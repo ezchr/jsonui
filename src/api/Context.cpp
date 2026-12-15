@@ -943,9 +943,12 @@ const frame& screen::layout(extent viewport) {
         else
             p->widgets.reset_scroll_motion(key, v);
     }
-    std::stable_sort(p->output.draws.begin(), p->output.draws.end(), [&](auto a, auto b) {
+    const auto layer_less = [&](auto a, auto b) {
         return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
-    });
+    };
+    auto& draws = p->output.draws;
+    if (!std::is_sorted(draws.begin(), draws.end(), layer_less))
+        std::stable_sort(draws.begin(), draws.end(), layer_less);
     p->dirty = false;
     p->anim.pendingUpdates.clear();
     p->output.revision = ++p->evaluations;
