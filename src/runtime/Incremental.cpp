@@ -34,8 +34,7 @@ void ResetLayout(LNode& n) {
     n.sliderStart = n.sliderEnd = 0;
     n.sliderThumb = {};
     n.sliderVertical = false;
-    n.progressClip.reset();
-    n.progressVertical = false;
+    n.sliderProgressRatio.reset();
     n.lines.clear();
 }
 

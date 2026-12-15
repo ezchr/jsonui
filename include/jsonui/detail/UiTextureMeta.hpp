@@ -1,8 +1,12 @@
 #pragma once
 #include "jsonui/value.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace jsonui::engine {
@@ -14,19 +18,26 @@ struct AsepriteFrame {
 struct AsepriteAnimation {
     std::vector<AsepriteFrame> frames;
     double duration = 0;
+    int sheetWidth = 0, sheetHeight = 0;
 
     const AsepriteFrame* Sample(double time, bool loop = true) const {
-        if (frames.empty() || duration <= 0 || !std::isfinite(time))
+        return SampleMilliseconds(std::max(time, 0.0) * 1000, loop);
+    }
+
+    const AsepriteFrame* SampleMilliseconds(double milliseconds, bool loop = true) const {
+        const double total = std::round(duration * 1000);
+        if (frames.empty() || total <= 0 || !std::isfinite(milliseconds))
             return nullptr;
-        time = std::max(0.0, time);
+        milliseconds = std::trunc(milliseconds);
         if (loop)
-            time = std::fmod(time, duration);
-        else if (time >= duration)
+            milliseconds = std::fmod(milliseconds, total);
+        else if (milliseconds >= total)
             return &frames.back();
         for (const auto& frame : frames) {
-            if (time < frame.seconds)
+            const double length = std::round(frame.seconds * 1000);
+            if (milliseconds < length)
                 return &frame;
-            time -= frame.seconds;
+            milliseconds -= length;
         }
         return &frames.back();
     }
@@ -38,28 +49,24 @@ struct TextureSidecar {
     float slice[4] = {0, 0, 0, 0};
     int baseW = 0, baseH = 0;
     std::shared_ptr<const AsepriteAnimation> animation;
+    std::array<float, 2> authoredUvExtent{};
 };
 
-inline bool ReadNineSlice(const json::Value* value, float (&slice)[4]) {
+inline bool ReadNineSliceMargins(const json::Value* value, std::span<float, 4> slice) {
     if (!value)
         return false;
-    if (value->IsNumber()) {
-        for (float& v : slice)
-            v = static_cast<float>(value->NumberOr());
-    } else if (value->IsArray() && value->ArrayOrEmpty().size() == 2) {
-        slice[0] = slice[2] = static_cast<float>(value->ArrayOrEmpty()[0].NumberOr(0));
-        slice[1] = slice[3] = static_cast<float>(value->ArrayOrEmpty()[1].NumberOr(0));
+    const auto margin = [](const json::Value& part) {
+        const auto result = static_cast<float>(part.IsBool() ? part.BoolOr() : part.NumberOr(0));
+        return std::isfinite(result) ? result : 0.f;
+    };
+    if (value->IsNumber() || value->IsBool()) {
+        std::ranges::fill(slice, margin(*value));
     } else if (value->IsArray() && value->ArrayOrEmpty().size() == 4) {
-        for (int i = 0; i < 4; ++i)
-            slice[i] = static_cast<float>(value->ArrayOrEmpty()[i].NumberOr(0));
+        for (std::size_t i = 0; i < slice.size(); ++i)
+            slice[i] = margin(value->ArrayOrEmpty()[i]);
     } else
         return false;
-    bool any = false;
-    for (float& v : slice) {
-        v = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
-        any |= v > 0;
-    }
-    return any;
+    return true;
 }
 
 inline TextureSidecar ParseTextureSidecar(const json::Value& value) {
@@ -67,38 +74,55 @@ inline TextureSidecar ParseTextureSidecar(const json::Value& value) {
     if (!value.IsObject())
         return out;
     out.present = true;
-    out.nine = ReadNineSlice(value.Find("nineslice_size"), out.slice);
-    if (const auto* size = value.Find("base_size");
-        size && size->IsArray() && size->ArrayOrEmpty().size() == 2) {
-        auto dim = [](double v) {
-            return std::isfinite(v) && v > 0 && v <= 1048576 ? static_cast<int>(v) : 0;
+    const auto* meta = value.Find("meta");
+    const auto* frames = value.Find("frames");
+    if (meta && !meta->IsNull()) {
+        const auto* image = meta->Find("image");
+        const auto* size = meta->Find("size");
+        const auto readInt = [](const json::Value* entry) -> std::optional<int> {
+            const auto* v = entry ? entry->GetIf<std::int64_t>() : nullptr;
+            if (v && *v >= std::numeric_limits<int>::min() && *v <= std::numeric_limits<int>::max())
+                return static_cast<int>(*v);
+            return std::nullopt;
         };
-        out.baseW = dim(size->ArrayOrEmpty()[0].NumberOr(0));
-        out.baseH = dim(size->ArrayOrEmpty()[1].NumberOr(0));
-    }
-    if (const auto* frames = value.Find("frames"); frames && frames->IsArray()) {
+        const auto width = readInt(size ? size->Find("w") : nullptr);
+        const auto height = readInt(size ? size->Find("h") : nullptr);
+        if (!image || !image->IsString() || !width || !height || !frames || !frames->IsArray() ||
+            frames->ArrayOrEmpty().size() > 16384)
+            return out;
+
         auto animation = std::make_shared<AsepriteAnimation>();
+        animation->sheetWidth = *width;
+        animation->sheetHeight = *height;
         for (const auto& entry : frames->ArrayOrEmpty()) {
-            if (animation->frames.size() >= 16384)
-                break;
             const auto* frame = entry.Find("frame");
-            const auto* duration = entry.Find("duration");
-            if (!frame || !frame->IsObject() || !duration || !duration->IsNumber())
-                continue;
-            const auto number = [&](const char* key, int fallback) {
-                const auto* v = frame->Find(key);
-                const double d = v ? v->NumberOr(fallback) : fallback;
-                return std::isfinite(d) && d >= 0 && d <= 1048576 ? static_cast<int>(d) : fallback;
-            };
-            AsepriteFrame f{number("x", -1), number("y", -1), number("w", 0), number("h", 0),
-                            duration->NumberOr() / 1000.0};
-            if (f.x < 0 || f.y < 0 || f.w <= 0 || f.h <= 0 || !std::isfinite(f.seconds) || f.seconds <= 0)
-                continue;
+            const auto milliseconds = readInt(entry.Find("duration"));
+            const auto x = readInt(frame ? frame->Find("x") : nullptr);
+            const auto y = readInt(frame ? frame->Find("y") : nullptr);
+            if (!milliseconds || *milliseconds <= 0 || !x || *x < 0 || !y || *y < 0)
+                return out;
+            AsepriteFrame f{*x, *y, readInt(frame->Find("w")).value_or(0),
+                            readInt(frame->Find("h")).value_or(0), *milliseconds / 1000.0};
             animation->frames.push_back(f);
             animation->duration += f.seconds;
         }
-        if (!animation->frames.empty())
-            out.animation = std::move(animation);
+        out.animation = std::move(animation);
+    } else {
+        out.nine = ReadNineSliceMargins(value.Find("nineslice_size"), out.slice);
+        if (const auto* size = value.Find("base_size"); size && size->IsArray() && size->ArrayOrEmpty().size() >= 2) {
+            auto dim = [](double v) {
+                return std::isfinite(v) && v > 0 && v <= 1048576 ? static_cast<int>(v) : 0;
+            };
+            for (std::size_t axis = 0; axis < 2; ++axis) {
+                const auto& component = size->ArrayOrEmpty()[axis];
+                const auto extent =
+                    static_cast<float>(component.IsBool() ? component.BoolOr() : component.NumberOr(0));
+                if (std::isfinite(extent))
+                    out.authoredUvExtent[axis] = extent;
+            }
+            out.baseW = dim(out.authoredUvExtent[0]);
+            out.baseH = dim(out.authoredUvExtent[1]);
+        }
     }
     return out;
 }

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <jsonui/args.hpp>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,8 @@ struct control {
     rect scroll_track;
     float scroll_max = 0;
     std::vector<value> binding_specs;
+    std::optional<float> slider_progress_ratio;
+    std::optional<std::array<float, 4>> nine_slice_override;
 };
 
 enum class command_kind { image, label, custom };

@@ -76,8 +76,9 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
             const auto* ref = p.Find("texture");
             if (!ref || !ref->IsString() || ref->StringOrEmpty().empty() || !resources_)
                 continue;
-            const auto tex = resources_->texture(ref->StringOrEmpty());
-            const auto pixels = tex ? resources_->pixels(ref->StringOrEmpty()) : nullptr;
+            const auto provider = texture_file_system(p);
+            const auto tex = resources_->texture(ref->StringOrEmpty(), provider);
+            const auto pixels = tex ? resources_->pixels(ref->StringOrEmpty(), provider) : nullptr;
             if (!tex || !pixels) {
                 ++stats_.missing_textures;
                 continue;
@@ -89,7 +90,7 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
             tint.a *= c.alpha;
             const bool bilinear = flag(p, "bilinear");
             const bool gray = flag(p, "grayscale");
-            for (const auto& quad : sprite_geometry(c, info))
+            for (const auto& quad : sprite_geometry(c, info, gs))
                 cv.textured(quad.destination, quad.source, *pixels, clip, tint, bilinear, gray);
             ++stats_.images;
         } else if (draw.kind == command_kind::label) {

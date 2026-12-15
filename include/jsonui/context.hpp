@@ -21,6 +21,19 @@ struct collection_row {
     bindings properties;
 };
 
+struct clip_state_event {
+    std::string name;
+    std::string control_path;
+    std::string collection;
+    int index = -1;
+    bool clipped = false;
+};
+
+struct clip_notifications {
+    std::vector<clip_state_event> events;
+    std::size_t dropped = 0;
+};
+
 class screen;
 
 class binding_writer {
@@ -50,6 +63,7 @@ class context {
     context& operator=(const context&) = delete;
 
     bool load_packs(std::vector<std::filesystem::path> roots);
+    bool load_packs(std::vector<std::filesystem::path> roots, texture_mounts mounts);
 
     bool load_pack(const std::filesystem::path& root) {
         return load_packs({root});
@@ -83,7 +97,7 @@ class context {
   private:
     struct impl;
     std::unique_ptr<impl> p;
-    bool load(std::vector<std::filesystem::path>, bool);
+    bool load(std::vector<std::filesystem::path>, bool, texture_mounts = {});
 };
 
 class screen {
@@ -132,6 +146,7 @@ class screen {
     void fire(std::string_view event);
 
     animation_notifications take_animation_notifications();
+    clip_notifications take_clip_notifications();
     // Sounds requested by input since the last call (host plays them).
     std::vector<sound_event> take_sounds();
 

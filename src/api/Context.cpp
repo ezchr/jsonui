@@ -29,46 +29,121 @@ rect intersect(rect a, rect b) {
             std::max(0.f, std::min(a.y + a.height, b.y + b.height) - y)};
 }
 
-void emit(frame& out, const engine::LNode& n, rect clip, bool clipping = true,
-          std::size_t parent = no_control) {
+bool mask_intersects_bounds(rect mask, rect bounds) {
+    if (mask.width * mask.height < std::numeric_limits<float>::epsilon())
+        return true;
+    const auto contains = [](rect r, float x, float y) {
+        return x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height;
+    };
+    const float right = bounds.x + bounds.width, bottom = bounds.y + bounds.height;
+    return contains(mask, bounds.x, bounds.y) || contains(mask, right, bounds.y) ||
+           contains(mask, bounds.x, bottom) || contains(mask, right, bottom) ||
+           contains(bounds, mask.x + mask.width * .5f, mask.y + mask.height * .5f);
+}
+
+bool outside_mask_for_batch(rect mask, rect bounds) {
+    const float width = std::round(mask.width), height = std::round(mask.height);
+    if (width == 0.f || height == 0.f)
+        return false;
+    const float left = std::round(mask.x), top = std::round(mask.y);
+    const float x = std::round(bounds.x), y = std::round(bounds.y);
+    return x > left + width || y > top + height || left > x + std::round(bounds.width) ||
+           top > y + std::round(bounds.height);
+}
+
+bool clip_flag(const engine::LNode& node, const char* property, bool fallback) {
+    const auto* value = node.Get(property);
+    if (!value)
+        return fallback;
+    if (value->IsInteger())
+        return value->IntegerOr() != 0;
+    return value->BoolOr(fallback);
+}
+
+struct clip_event_state {
+    std::unordered_set<std::string> clipped_controls;
+    clip_notifications notifications;
+
+    void update(const engine::LNode& n, bool outside) {
+        const auto* name = n.Get("clip_state_change_event");
+        if (!name || !name->IsString())
+            return;
+        const bool changed = outside ? clipped_controls.insert(n.instanceKey).second
+                                     : clipped_controls.erase(n.instanceKey) != 0;
+        if (!changed)
+            return;
+        constexpr std::size_t max_pending = 4096;
+        if (notifications.events.size() < max_pending)
+            notifications.events.push_back({name->StringOrEmpty(), n.instanceKey, n.collection, n.index, outside});
+        else
+            ++notifications.dropped;
+    }
+};
+
+void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std::optional<rect> mask = {},
+          bool clipping = true, bool draw_subtree = true, std::size_t parent = no_control) {
     if (!n.visible || !n.paint)
         return;
     const rect bounds{n.ax, n.ay, n.w, n.h};
     const auto viewport = rect{0, 0, out.viewport.width, out.viewport.height};
-    if (const auto* allowed = n.Get("allow_clipping"); allowed && allowed->IsBool())
-        clipping = allowed->BoolOr();
-    if (n.Bool("clips_children", false) && n.type != "button")
-        clip = intersect(clip, bounds);
-    if (n.progressClip) {
-        rect progressClip = bounds;
-        if (n.progressVertical)
-            progressClip.height = *n.progressClip;
-        else
-            progressClip.width = *n.progressClip;
-        clip = intersect(clip, progressClip);
-        clipping = true;
+    clipping = clip_flag(n, "allow_clipping", clipping);
+    if (clip_flag(n, "clips_children", false)) {
+        const float width = std::max(0.f, bounds.width), height = std::max(0.f, bounds.height);
+        if (mask && draw_subtree)
+            draw_subtree = mask_intersects_bounds(*mask, {bounds.x, bounds.y, width, height});
+        float x = 0, y = 0;
+        if (const auto* offset = n.Get("clip_offset"); offset && offset->IsArray()) {
+            const auto component = [&](std::size_t axis) {
+                if (axis >= offset->ArrayOrEmpty().size())
+                    return 0.f;
+                const auto& value = offset->ArrayOrEmpty()[axis];
+                const float inset = value.IsBool() ? static_cast<float>(value.BoolOr())
+                                                   : static_cast<float>(value.NumberOr(0));
+                return std::isfinite(inset) ? inset : 0.f;
+            };
+            x = component(0);
+            y = component(1);
+        }
+        const rect inset{bounds.x + x, bounds.y + y, width - 2 * x, height - 2 * y};
+        if (mask) {
+            mask = intersect(*mask, inset);
+        } else {
+            const float left = std::max(0.f, inset.x), top = std::max(0.f, inset.y);
+            mask = {left, top, std::max(0.f, inset.x + inset.width - left),
+                    std::max(0.f, inset.y + inset.height - top)};
+        }
     }
+    const auto clip = clipping && mask ? intersect(viewport, *mask) : viewport;
     const auto index = out.controls.size();
     out.controls.push_back({n.id, n.instanceKey, n.type, n.collection, n.index, n.layer, bounds,
-                            clipping ? clip : viewport, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
+                            clip, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
                             parent, n.scrollOffset, n.scrollRange});
     auto& control = out.controls.back();
     control.slider_start = n.sliderStart;
     control.slider_end = n.sliderEnd;
     control.slider_thumb = {n.sliderThumb[0], n.sliderThumb[1], n.sliderThumb[2], n.sliderThumb[3]};
     control.slider_vertical = n.sliderVertical;
+    control.slider_progress_ratio = n.sliderProgressRatio;
+    control.nine_slice_override = n.nineSliceOverride;
     control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
     control.scroll_max = n.scrollMax;
     if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
         control.binding_specs = n.src->bindings;
-    if (n.type == "image")
-        out.draws.push_back({command_kind::image, index});
-    else if (n.type == "label")
-        out.draws.push_back({command_kind::label, index});
-    else if (n.type == "custom")
-        out.draws.push_back({command_kind::custom, index});
+    if (draw_subtree) {
+        const bool outside = clipping && mask && outside_mask_for_batch(*mask, bounds);
+        if (clipping || n.type == "image" || n.type == "label" || n.type == "custom")
+            clip_events.update(n, outside);
+        if (!outside) {
+            if (n.type == "image")
+                out.draws.push_back({command_kind::image, index});
+            else if (n.type == "label")
+                out.draws.push_back({command_kind::label, index});
+            else if (n.type == "custom")
+                out.draws.push_back({command_kind::custom, index});
+        }
+    }
     for (auto& kid : n.kids)
-        emit(out, *kid, clip, clipping, index);
+        emit(out, *kid, clip_events, mask, clipping, draw_subtree, index);
 }
 
 struct data_source final : engine::UiData {
@@ -120,6 +195,7 @@ struct context::impl {
     bindings natives = jsonui::native_variables(jsonui::platform::windows_desktop);
     std::shared_ptr<library> lib;
     std::vector<std::filesystem::path> roots;
+    texture_mounts mounts;
     std::vector<std::string> problems;
     bool packs = true;
     std::shared_ptr<assets> resources;
@@ -139,6 +215,7 @@ struct screen::impl {
     std::unordered_map<std::string, float> scroll_ranges;
     std::vector<sound_event> sounds;
     engine::AnimHost anim;
+    clip_event_state clipEvents;
     detail::widget_state widgets;
     build_report report;
     std::unique_ptr<engine::Node> tree;
@@ -168,7 +245,7 @@ context::~context() = default;
 context::context(context&&) noexcept = default;
 context& context::operator=(context&&) noexcept = default;
 
-bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
+bool context::load(std::vector<std::filesystem::path> roots, bool packs, texture_mounts mounts) {
     auto candidate = std::make_shared<library>();
     std::vector<std::string> paths;
     paths.reserve(roots.size());
@@ -185,7 +262,7 @@ bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
 
     if (!scanned)
         return false;
-    p->resources = std::make_shared<assets>(packs ? roots : std::vector<std::filesystem::path>{});
+    p->resources = std::make_shared<assets>(packs ? roots : std::vector<std::filesystem::path>{}, mounts);
     p->resources->load_language(p->locale);
     auto fonts = std::make_shared<font_system>();
     fonts->set_locale(p->locale);
@@ -193,6 +270,7 @@ bool context::load(std::vector<std::filesystem::path> roots, bool packs) {
     p->fonts = std::move(fonts);
     p->lib = std::move(candidate);
     p->roots = std::move(roots);
+    p->mounts = std::move(mounts);
     p->packs = packs;
     return true;
 }
@@ -255,12 +333,16 @@ bool context::load_packs(std::vector<std::filesystem::path> roots) {
     return load(std::move(roots), true);
 }
 
+bool context::load_packs(std::vector<std::filesystem::path> roots, texture_mounts mounts) {
+    return load(std::move(roots), true, std::move(mounts));
+}
+
 bool context::load_ui_directories(std::vector<std::filesystem::path> roots) {
     return load(std::move(roots), false);
 }
 
 bool context::reload() {
-    return load(p->roots, p->packs);
+    return load(p->roots, p->packs, p->mounts);
 }
 
 bool context::changed() const {
@@ -434,6 +516,10 @@ void screen::fire(std::string_view event) {
     p->dirty = true;
 }
 
+clip_notifications screen::take_clip_notifications() {
+    return std::exchange(p->clipEvents.notifications, {});
+}
+
 animation_notifications screen::take_animation_notifications() {
     auto result = std::move(p->anim.notifications);
     p->anim.notifications = {};
@@ -602,6 +688,10 @@ const frame& screen::layout(extent viewport) {
     svc.radioSelection = &radios;
     if (p->resources) {
         auto res = p->resources;
+        if (!svc.textureAsset)
+            svc.textureAsset = [res](std::string_view name, std::string_view provider) {
+                return res->texture(name, provider);
+            };
         if (!svc.localize)
             svc.localize = [res](const std::string& name) {
                 return res->localize(name);
@@ -662,7 +752,7 @@ const frame& screen::layout(extent viewport) {
         for (int pass = 1; pass < 8 && p->anim.replayNeeded; ++pass)
             result = engine::EvaluateTree(*p->tree, p->data, svc, p->cache, viewport.width, viewport.height);
         if (result)
-            emit(p->output, *result, {0, 0, viewport.width, viewport.height});
+            emit(p->output, *result, p->clipEvents);
     } else {
         p->cache.Reset();
         p->anim.bindingRecs.clear();
@@ -671,6 +761,12 @@ const frame& screen::layout(extent viewport) {
         p->anim.animating = false;
     }
     p->widgets.prune(previous, p->anim.liveInstances);
+    std::erase_if(p->clipEvents.clipped_controls, [&](const auto& key) {
+        return !p->anim.liveInstances.contains(std::string_view(key));
+    });
+    std::erase_if(p->anim.imageSlices, [&](const auto& entry) {
+        return !p->anim.liveInstances.contains(std::string_view(entry.first));
+    });
     previous.clear();
     p->cache.ReleaseRetired();
     p->scroll_ranges.clear();

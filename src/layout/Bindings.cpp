@@ -543,7 +543,7 @@ bool Evaluator::Dynamic(const json::Value& v) {
 namespace {
 // Properties a "#name" entry in the property bag overrides, sorted for binary search: this runs for
 // every bag entry of every control on every layout.
-constexpr std::array<std::string_view, 49> kBagProperties{
+constexpr std::array<std::string_view, 50> kBagProperties{
     "allow_clipping",
     "allow_debug_missing_texture",
     "alpha",
@@ -552,6 +552,7 @@ constexpr std::array<std::string_view, 49> kBagProperties{
     "backup_font_type",
     "bilinear",
     "clip_direction",
+    "clip_offset",
     "clip_pixelperfect",
     "clip_ratio",
     "clips_children",
@@ -608,7 +609,9 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
         if (key == "controls" || key == "bindings")
             continue;
 
-        const bool dynamic = Dynamic(v);
+        const bool literalClipEvent = key == "clip_state_change_event" && v.IsString() &&
+                                      v.StringOrEmpty().starts_with('#');
+        const bool dynamic = !literalClipEvent && Dynamic(v);
         if (dynamicOnly && !dynamic)
             continue;
         auto resolved = dynamic ? ResolveValue(n, v, vars) : v;
@@ -618,7 +621,43 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
             n.p.As<json::Value::Object>().emplace_back(key, std::move(resolved));
     }
 
+    if ((n.type == "image")) {
+        if (const auto* system = n.p.Find("texture_file_system");
+            system && (!system->IsString() || system->StringOrEmpty().empty()))
+            n.p.Erase("texture_file_system");
+        if (services.anim) {
+            const auto& slices = services.anim->imageSlices;
+            if (const auto it = slices.find(n.instanceKey); it != slices.end())
+                n.nineSliceOverride = it->second;
+        }
+        std::array<float, 4> margins{};
+        if (ReadNineSliceMargins(n.bag.Find("#nineslice_size"), margins)) {
+            const auto nonzero = [](float margin) {
+                return margin != 0.f;
+            };
+            std::array<float, 4> authored{};
+            if (n.nineSliceOverride || std::ranges::any_of(margins, nonzero) ||
+                (ReadNineSliceMargins(n.p.Find("nineslice_size"), authored) &&
+                 std::ranges::any_of(authored, nonzero))) {
+                n.nineSliceOverride = margins;
+                if (services.anim)
+                    services.anim->imageSlices.insert_or_assign(n.instanceKey, margins);
+            }
+        }
+    }
+
     for (const auto& [key, value] : n.bag.ObjectOrEmpty()) {
+        if (key == "#texture_file_system" && (n.type == "image")) {
+            n.p.Set("texture_file_system", json::Value(value.StringOr("")));
+            continue;
+        }
+        if (key == "#texture" && (n.type == "image")) {
+            auto path = value.StringOr("");
+            if (path.size() > 1023)
+                path.clear();
+            n.p.Set("texture", json::Value(std::move(path)));
+            continue;
+        }
         if (key.size() < 2 || key[0] != '#' || value.IsNull())
             continue;
         const std::string_view prop = std::string_view(key).substr(1);

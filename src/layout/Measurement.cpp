@@ -138,16 +138,27 @@ void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fil
         int tw = 0, th = 0;
         const std::string tex = n.Str("texture");
         if (!tex.empty()) {
-            const auto it = imageSizes.find(tex);
+            const auto provider = texture_file_system(n.p);
+            auto key = tex;
+            key.push_back('\0');
+            key.append(provider);
+            const auto it = imageSizes.find(key);
             if (it != imageSizes.end()) {
                 tw = it->second.first;
                 th = it->second.second;
             } else {
-                if (!((services.textureBaseSize && services.textureBaseSize(tex, tw, th)) ||
-                      (services.textureSize && services.textureSize(tex, tw, th))))
-                    tw = th = 0;
+                if (provider == default_texture_file_system) {
+                    if (!((services.textureBaseSize && services.textureBaseSize(tex, tw, th)) ||
+                          (services.textureSize && services.textureSize(tex, tw, th))))
+                        tw = th = 0;
+                } else if (services.textureAsset) {
+                    if (const auto asset = services.textureAsset(tex, provider)) {
+                        tw = asset->metadata.baseW > 0 ? asset->metadata.baseW : asset->width;
+                        th = asset->metadata.baseH > 0 ? asset->metadata.baseH : asset->height;
+                    }
+                }
                 if (imageSizes.size() < 4096)
-                    imageSizes.emplace(tex, std::pair{tw, th});
+                    imageSizes.emplace(std::move(key), std::pair{tw, th});
             }
             if (tw > 0 && th > 0) {
                 iw = static_cast<float>(tw);

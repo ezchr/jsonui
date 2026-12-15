@@ -1,5 +1,6 @@
 #pragma once
 #include "jsonui/animation.hpp"
+#include "jsonui/assets.hpp"
 #include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/FontKind.hpp"
 #include "jsonui/detail/JsonUi.hpp"
@@ -85,6 +86,7 @@ struct AnimHost {
     };
 
     std::unordered_map<std::string, BindingRec> bindingRecs;
+    std::unordered_map<std::string, std::array<float, 4>> imageSlices;
     using KeySet = std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>>;
     // Views of the instance keys of the controls in the evaluated tree: valid while that tree lives
     // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
@@ -181,6 +183,7 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureSize;
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
+    std::function<std::optional<texture_asset>(std::string_view, std::string_view)> textureAsset;
     std::function<std::string(const std::string& key)> localize;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
@@ -274,8 +277,8 @@ struct LNode {
     float sliderStart = 0, sliderEnd = 0;
     std::array<float, 4> sliderThumb{};
     bool sliderVertical = false;
-    std::optional<float> progressClip;
-    bool progressVertical = false;
+    std::optional<float> sliderProgressRatio;
+    std::optional<std::array<float, 4>> nineSliceOverride;
     int layer = 0;
     float alpha = 1.0f;
     float descendantAlpha = 1.0f;
