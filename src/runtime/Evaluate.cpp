@@ -330,11 +330,15 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
             continue;
         const json::Value* sc = b.Find("source_control_name");
-        Volatile(); // the value comes from another control
-        if (sc && sc->IsString() && !sc->StringOrEmpty().empty() &&
-            ControlName(sc->StringOrEmpty()) != n->id &&
-            !FindControl(ControlName(sc->StringOrEmpty()),
-                         b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope")),
+        if (!sc || !sc->IsString() || sc->StringOrEmpty().empty() ||
+            ControlName(sc->StringOrEmpty()) == n->id)
+            continue; // reads only this control's own (recorded) inputs
+        const bool sibling = b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope"));
+        if (sibling)
+            SiblingView(); // resolved within the parent's subtree
+        else
+            Volatile(); // the value comes from another control
+        if (!FindControl(ControlName(sc->StringOrEmpty()), sibling,
                          b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope"))))
             deferredView = true;
     }
@@ -359,14 +363,23 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     MaterializeDefaults(*n, vars);
     ResolveProps(*n, vars);
     if (services.radioSelection && n->type == "toggle" && n->Bool("radio_toggle_group", false)) {
-        Volatile(); // the index depends on the toggles built before it
         const auto group = n->Str("toggle_name");
         if (!group.empty()) {
             int& next = radioIndices[group];
+            const int before = next;
             const int forced = static_cast<int>(n->Num("toggle_group_forced_index", -1));
             const int index = forced >= 0 ? forced : next;
             next = std::max(next, index + 1);
             const auto found = services.radioSelection->find(group);
+            if (memoize) {
+                // The index depends on the toggles built before it: TryReuse checks the counter.
+                n->memo->radioIn.emplace_back(group, before);
+                n->memo->radioOut.emplace_back(group, next);
+                Record({.kind = EvalRead::Kind::Radio,
+                        .found = found != services.radioSelection->end(),
+                        .index = found != services.radioSelection->end() ? found->second : -1,
+                        .a = group});
+            }
             const int selected = found != services.radioSelection->end()
                                      ? found->second
                                      : static_cast<int>(n->Num("toggle_group_default_selected", 0));

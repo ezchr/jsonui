@@ -99,9 +99,12 @@ void Evaluator::MeasureLabel(LNode& n, float wrap, float& iw, float& ih) {
     float width = 0;
     LayoutText(plain, scale, font, wrap, lines, width);
     iw = LabelDefaultWidth(width, font == FontKind::Bitmap);
-    ih = plain.empty() && !n.bag.Find("#edit_display_text") ? 0.f :
-         std::max(0.f, static_cast<float>(lines) * LineHeight(scale, font) +
-                       (lines - 1) * static_cast<float>(n.Num("line_padding", 0)) * scale);
+    // The game's text block: the first line's box, then one line step per further line.
+    const float padding = static_cast<float>(n.Num("line_padding", 0));
+    ih = plain.empty() && !n.bag.Find("#edit_display_text")
+             ? 0.f
+             : std::max(0.f, FirstLineBox(scale, font, padding) +
+                                 static_cast<float>(lines - 1) * LineStep(scale, font, padding));
     n.textLines = lines;
     n.textWidth = width;
 }
@@ -201,6 +204,21 @@ float Evaluator::LineHeight(float scale, FontKind font) const {
     if (services.lineHeight)
         return services.lineHeight(scale, font);
     return 9.0f * scale;
+}
+
+// Bedrock lays text out in lines of wrap_height units (10 for the bitmap font) and gives the
+// first line a box of 8 units (the glyph cell); line_padding is added to both. Glyphs are
+// drawn from the top of each line. Outline fonts use their glyph cell as the box.
+float Evaluator::FirstLineBox(float scale, FontKind font, float padding) const {
+    if (font == FontKind::Bitmap)
+        return (8.0f + padding) * scale;
+    return LineHeight(scale, font) + padding * scale;
+}
+
+float Evaluator::LineStep(float scale, FontKind font, float padding) const {
+    if (font == FontKind::Bitmap)
+        return (10.0f + padding) * scale;
+    return std::max(9.0f * scale, LineHeight(scale, font)) + padding * scale;
 }
 
 void Evaluator::LayoutText(const std::string& text, float scale, FontKind font, float wrapWidth, int& lines,

@@ -81,6 +81,35 @@ void Evaluator::WrapFinal(LNode& n) {
         return;
     }
     WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines);
+    if (n.bag.Find("#edit_display_text") || n.h <= 0 || n.lines.size() < 2)
+        return;
+    // Like the game, keep only the lines whose step fits the label's height and end the last kept
+    // line with an ellipsis: drop its last letter, then more until the three dots fit the width.
+    const float padding = static_cast<float>(n.Num("line_padding", 0));
+    const float step = LineStep(scale, font, padding), box = FirstLineBox(scale, font, padding);
+    std::size_t count = 1;
+    while (count < n.lines.size() && step * static_cast<float>(count) + std::min(step, box) <= n.h)
+        ++count;
+    if (count >= n.lines.size())
+        return;
+    n.lines.resize(count);
+    std::string& last = n.lines.back();
+    const auto popLetter = [&] {
+        while (!last.empty() && (static_cast<unsigned char>(last.back()) & 0xc0) == 0x80)
+            last.pop_back();
+        if (!last.empty())
+            last.pop_back();
+        // Never leave half a formatting code ("\xc2\xa7" + code) behind.
+        while (last.size() >= 2 && last.ends_with("\xc2\xa7"))
+            last.resize(last.size() - 2);
+    };
+    const float dots = Measure(".", scale, font) * 3.0f;
+    const float limit = n.w > 0 ? n.w : 0.f;
+    popLetter();
+    while (!last.empty() && Measure(last, scale, font) + dots > limit)
+        popLetter();
+    if (dots <= limit)
+        last += "...";
 }
 
 void Evaluator::WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
@@ -400,7 +429,6 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 continue;
             }
             if (type == "view") {
-                Volatile(); // the value comes from another control
                 const json::Value* expr = b.Find("source_property_name");
                 const json::Value* target = b.Find("target_property_name");
                 if (!expr || !expr->IsString() || !target || !target->IsString())
@@ -413,10 +441,15 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
 
                     const std::string control = ControlName(sc->StringOrEmpty());
                     if (control != n.id) {
-                        source = FindControl(
-                            control,
-                            b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope")),
-                            b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope")));
+                        const bool sibling =
+                            b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope"));
+                        if (sibling)
+                            SiblingView(); // resolved within the parent's subtree
+                        else
+                            Volatile(); // the value comes from another control
+                        source = FindControl(control, sibling,
+                                             b.Find("resolve_ancestor_scope") &&
+                                                 Truthy(*b.Find("resolve_ancestor_scope")));
                         if (!source) {
 
                             missing(target->StringOrEmpty());

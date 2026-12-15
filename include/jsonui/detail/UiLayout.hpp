@@ -206,7 +206,8 @@ struct EvalRead {
         State,
         Override,
         Alpha,
-        Destroyed
+        Destroyed,
+        Radio // the host's selected index of radio group `a`
     };
     Kind kind = Kind::Global;
     bool found = false;
@@ -223,6 +224,12 @@ struct NodeMemo {
     std::vector<EvalRead> reads;                                          // made by this control itself
     std::vector<std::pair<std::string, std::optional<json::Value>>> vars; // $variables read in the subtree
     std::vector<AnimHost::BindingRec*> bindingRecs;                       // binding records it owns
+    // A view binding reads a control in the parent's name scope (resolve_sibling_scope). Such a
+    // control is only reused together with its parent's subtree, never re-parented on its own.
+    bool siblingView = false;
+    // Radio toggles number themselves in build order per group: the group counters this subtree
+    // started from (first toggle of each group) and left behind (after its last toggle).
+    std::vector<std::pair<std::string, int>> radioIn, radioOut;
     // Instantiate arguments that shape the result besides the reads.
     const Node* node = nullptr;
     std::shared_ptr<const json::Value> inheritedBag;

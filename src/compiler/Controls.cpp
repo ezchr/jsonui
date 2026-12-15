@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <deque>
+#include <jsonui/detail/FastHash.hpp>
 #include <optional>
 #include <utility>
 
@@ -66,13 +67,75 @@ std::string Literal(const json::Value& v, bool expression) {
     }
 }
 
+// Template variables, layered instead of copied: a control that assigns variables gets a small
+// layer of its own over the scope it was built in (copying the whole inherited map per control
+// made screen compilation quadratic in template depth).
+class Scope {
+  public:
+    explicit Scope(const Vars& base) : base_(&base) {
+    }
+
+    explicit Scope(const Scope* parent) : parent_(parent) {
+    }
+
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+    const json::Value* Find(std::string_view name) const {
+        const detail::hashed_view key(name); // hashed once for the whole chain
+        for (const Scope* s = this; s; s = s->parent_) {
+            if (const auto it = s->own_.find(key); it != s->own_.end())
+                return &it->second;
+            if (s->base_)
+                if (const auto it = s->base_->find(std::string(name)); it != s->base_->end())
+                    return &it->second;
+        }
+        return nullptr;
+    }
+
+    bool Contains(std::string_view name) const {
+        return Find(name) != nullptr;
+    }
+
+    void Set(const std::string& name, json::Value value) {
+        own_.insert_or_assign(name, std::move(value));
+    }
+
+    Vars Flatten() const {
+        Vars out = parent_ ? parent_->Flatten() : Vars{};
+        if (base_)
+            for (const auto& [k, v] : *base_)
+                out.insert_or_assign(k, v);
+        for (const auto& [k, v] : own_)
+            out.insert_or_assign(k, v);
+        return out;
+    }
+
+  private:
+    struct Hash {
+        using is_transparent = void;
+
+        std::size_t operator()(std::string_view v) const noexcept {
+            return detail::fast_string_hash{}(v);
+        }
+
+        std::size_t operator()(const detail::hashed_view& v) const noexcept {
+            return v.hash;
+        }
+    };
+
+    std::unordered_map<std::string, json::Value, Hash, detail::hashed_view_equal> own_;
+    const Vars* base_ = nullptr;
+    const Scope* parent_ = nullptr;
+};
+
 struct VarScope {
-    const Vars& local;
+    const Scope& local;
     const Vars* globals = nullptr;
 
     const json::Value* Find(const std::string& name) const {
-        if (auto it = local.find(name); it != local.end())
-            return &it->second;
+        if (const auto* v = local.Find(name))
+            return v;
         if (globals)
             if (auto it = globals->find(name); it != globals->end())
                 return &it->second;
@@ -150,7 +213,8 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
 
 json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved) {
-    return SubstituteImpl(value, VarScope{vars}, unresolved, 0);
+    const Scope scope(vars);
+    return SubstituteImpl(value, VarScope{scope}, unresolved, 0);
 }
 
 namespace {
@@ -174,8 +238,8 @@ class Builder {
     }
 
     std::unique_ptr<Node>
-    Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Vars& parentVars,
-          const std::string& parentPath, int depth,
+    Build(const std::string& key, const json::Value& overrides, const std::string& ns,
+          const Scope& parentVars, const std::string& parentPath, int depth,
           const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr) {
         if (depth > 64 || report.nodes >= 100000) {
             report.missingControls.insert("template expansion limit: " + key);
@@ -253,10 +317,10 @@ class Builder {
         if (defNs != ns)
             applyNested(defNs);
 
-        std::optional<Vars> ownVars;
-        auto writable = [&]() -> Vars& {
+        std::optional<Scope> ownVars;
+        auto writable = [&]() -> Scope& {
             if (!ownVars)
-                ownVars.emplace(parentVars);
+                ownVars.emplace(&parentVars);
             return *ownVars;
         };
         std::unordered_set<std::string> chainDefaults;
@@ -310,7 +374,7 @@ class Builder {
                 }
             }
         }
-        const Vars& vars = ownVars ? *ownVars : parentVars;
+        const Scope& vars = ownVars ? *ownVars : parentVars;
 
         std::vector<std::pair<const std::string*, const json::Value*>> propRefs;
         std::vector<const json::Value*> bindingList;
@@ -454,7 +518,7 @@ class Builder {
                     descriptor->ns = ns;
                     descriptor->parentPath = node->path;
                     if (!deferredScope)
-                        deferredScope = std::make_shared<const Vars>(vars);
+                        deferredScope = std::make_shared<const Vars>(vars.Flatten());
                     descriptor->vars = deferredScope;
                     descriptor->depth = depth + 1;
                 }
@@ -550,7 +614,7 @@ class Builder {
         return EvalExpression(expression, env, result) && !missing;
     }
 
-    json::Value Sub(const json::Value& value, const Vars& vars,
+    json::Value Sub(const json::Value& value, const Scope& vars,
                     std::unordered_set<std::string>* unresolved) const {
         return SubstituteImpl(value, VarScope{vars, &globals}, unresolved, 0);
     }
@@ -559,7 +623,7 @@ class Builder {
         return std::string("\x01") + "default:" + name;
     }
 
-    void AssignVariable(Vars& vars, const std::string& rawName, const json::Value& value,
+    void AssignVariable(Scope& vars, const std::string& rawName, const json::Value& value,
                         std::unordered_set<std::string>* chainDefaults = nullptr) {
         std::string name = rawName;
         bool onlyDefault = false;
@@ -569,22 +633,25 @@ class Builder {
             name = name.substr(0, bar);
         }
         if (onlyDefault) {
-            const bool explicitValue = vars.contains(name) && !vars.contains(DefaultMark(name));
+            const auto* mark = vars.Find(DefaultMark(name));
+            const bool explicitValue = vars.Contains(name) && !(mark && mark->BoolOr(false));
             if ((explicitValue || globals.contains(name)) && !(chainDefaults && chainDefaults->count(name)))
                 return;
             if (chainDefaults)
                 chainDefaults->insert(name);
-            vars[DefaultMark(name)] = json::Value(true);
+            vars.Set(DefaultMark(name), json::Value(true));
         } else {
             if (chainDefaults)
                 chainDefaults->erase(name);
-            vars.erase(DefaultMark(name));
+            // A later explicit value clears an inherited default mark (shadowed, not erased).
+            if (const auto* mark = vars.Find(DefaultMark(name)); mark && mark->BoolOr(false))
+                vars.Set(DefaultMark(name), json::Value(false));
         }
         if (value.IsString() && value.StringOrEmpty().contains('$')) {
-            vars[name] = Sub(value, vars, nullptr);
+            vars.Set(name, Sub(value, vars, nullptr));
             return;
         }
-        vars[name] = value;
+        vars.Set(name, value);
     }
 
     void MergeChildren(std::vector<ChildEntry>& list, const json::Value& controls, const std::string& ns) {
@@ -601,7 +668,7 @@ class Builder {
     }
 
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-                      int depth, const Vars& vars, std::unordered_set<std::string>& visited,
+                      int depth, const Scope& vars, std::unordered_set<std::string>& visited,
                       const std::string& alternateNs = {}, std::string* resolvedNs = nullptr) {
         if (depth > 64) {
             report.missingControls.insert("inheritance depth limit: " + ref);
@@ -635,7 +702,7 @@ class Builder {
             if (parent[0] == '@')
                 parent.erase(0, 1);
             if (parent.contains('$')) {
-                Vars scope = vars;
+                Scope scope(&vars);
                 for (const auto& [key, value] : def->json->ObjectOrEmpty())
                     if (key.starts_with('$'))
                         AssignVariable(scope, key, value);
@@ -655,7 +722,7 @@ std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference
     const size_t dot = reference.find('.');
     const std::string ns = dot == std::string::npos ? "" : reference.substr(0, dot);
     const std::string name = dot == std::string::npos ? reference : reference.substr(dot + 1);
-    Vars vars = rootVars;
+    const Scope vars(rootVars);
     return builder.Build(name + "@" + reference, json::Value::MakeObject(), ns, vars, {}, 0);
 }
 
@@ -663,9 +730,10 @@ std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factor
     if (!factory.attempted) {
         factory.attempted = true;
         Builder builder(library, report, library.GlobalVariables(), true);
-        factory.compiled =
-            builder.Build(factory.key, json::Value::MakeObject(), factory.ns,
-                          factory.vars ? *factory.vars : Vars{}, factory.parentPath, factory.depth);
+        static const Vars none;
+        const Scope scope(factory.vars ? *factory.vars : none);
+        factory.compiled = builder.Build(factory.key, json::Value::MakeObject(), factory.ns, scope,
+                                         factory.parentPath, factory.depth);
         factory.vars.reset();
     }
     return factory.compiled;

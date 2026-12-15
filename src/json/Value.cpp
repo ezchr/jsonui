@@ -135,7 +135,8 @@ struct Parser {
     void SkipSpace() {
         while (pos < text.size()) {
             const char c = text[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+            if (static_cast<unsigned char>(c) <= ' ' &&
+                (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v')) {
                 pos++;
             } else if (c == '/' && pos + 1 < text.size() && text[pos + 1] == '/') {
                 while (pos < text.size() && text[pos] != '\n')
@@ -160,13 +161,17 @@ struct Parser {
         pos++;
         out.clear();
         while (pos < text.size()) {
+            // Copy the run up to the next quote or escape in one step.
+            std::size_t run = pos;
+            while (run < text.size() && text[run] != '"' && text[run] != '\\')
+                ++run;
+            out.append(text.data() + pos, run - pos);
+            pos = run;
+            if (pos >= text.size())
+                break;
             const char c = text[pos++];
             if (c == '"')
                 return true;
-            if (c != '\\') {
-                out += c;
-                continue;
-            }
             if (pos >= text.size())
                 break;
             const char e = text[pos++];
