@@ -25,6 +25,28 @@ LNode& child(LNode& parent, const char* id, const char* type) {
     return ref;
 }
 bool near(float a, float b) { return std::abs(a-b) < .0001f; }
+void native_backup_font_test() {
+    EmptyData data;
+    UiServices services;
+    services.resolveFont = [](FontKind kind) {
+        return kind == FontKind::Seven ? FontKind::Bitmap : kind;
+    };
+    services.textWidth = [](const std::string&, float, FontKind kind) {
+        return kind == FontKind::Ten ? 50.f : 20.f;
+    };
+    Node label;
+    label.name = label.path = "label";
+    label.type = "label";
+    label.props.Set("text", json::Value("Title"));
+    label.props.Set("font_type", json::Value("MinecraftSeven"));
+    label.props.Set("backup_font_type", json::Value("MinecraftTen"));
+    auto layout = EvaluateTree(label, data, services, 320, 180);
+    assert(layout && layout->Str("font_type") == "MinecraftTen" && near(layout->textWidth, 50));
+
+    label.props.Set("font_type", json::Value("default"));
+    layout = EvaluateTree(label, data, services, 320, 180);
+    assert(layout && layout->Str("font_type") == "default" && near(layout->textWidth, 20));
+}
 void hover_tests() {
     LNode button;
     button.instanceKey = "button";
@@ -200,6 +222,7 @@ void layout_tests() {
 }
 int main() {
     hover_tests();
+    native_backup_font_test();
     for (bool external : {false,true}) for (bool incremental : {false,true}) authored_hover_tests(external,incremental);
     layout_tests();
     inherited_bag_tests(false);
