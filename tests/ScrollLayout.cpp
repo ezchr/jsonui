@@ -141,5 +141,30 @@ int main() {
     const auto& nextStep = horizontal.layout({120, 120});
     CHECK(close(get(nextStep, "scroller").scroll_offset, .2));
     CHECK(close(get(nextStep, "columns").bounds.x, 4.875));
+    auto touchColumns = ctx.create_document(document, "widgets.horizontal_scroll");
+    touchColumns.set_input_mode(input_mode::touch);
+    input_router touchRouter;
+    const auto view = [&]() -> const frame& { return touchColumns.layout({120, 120}); };
+    touchColumns.apply_input(touchRouter.press(view(), 5, 15, 15));
+    CHECK(touchRouter.move(view(), 5, 15, 10).empty());
+    // Changing the binding while held gates movement without losing the capture.
+    const std::string path = get(view(), "scroller").path;
+    touchColumns.set_control_property(path, "#gesture_control_enabled", value(false));
+    CHECK(touchRouter.move(view(), 5, 5, 10).empty());
+    touchColumns.set_control_property(path, "#gesture_control_enabled", value(true));
+    touchColumns.apply_input(touchRouter.move(view(), 5, -5, 10));
+    touchColumns.update(.05);
+    CHECK(std::abs(get(view(), "scroller").scroll_offset - 12.4924f) < .001f);
+    CHECK(close(get(view(), "columns").bounds.y, 5));
+    touchColumns.set_control_property(path, "#force_scroll_to_end", value(true));
+    CHECK(close(get(view(), "scroller").scroll_offset, 920));
+    touchColumns.apply_input(touchRouter.move(view(), 5, 5, 10));
+    touchColumns.update(.05);
+    CHECK(std::abs(get(view(), "scroller").scroll_offset - (920.f - 12.4924f)) < .001f);
+    const auto touchRelease = touchRouter.release(view(), 5, 5, 10);
+    CHECK(std::ranges::none_of(touchRelease, [](const auto& event) {
+        return event.phase == input_phase::activate;
+    }));
+    touchColumns.apply_input(touchRelease);
     std::cout << "Scroll layout and track drag checks passed\n";
 }

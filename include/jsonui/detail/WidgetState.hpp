@@ -9,6 +9,8 @@
 #include <optional>
 #include <unordered_map>
 
+namespace jsonui::engine { struct UiServices; }
+
 namespace jsonui::detail {
 
 struct binding_write {
@@ -28,6 +30,23 @@ class widget_state {
     std::unordered_map<std::string, int> wheel_selections;
     std::unordered_map<std::string, int> radio_selection;
 
+    struct ScrollGesture {
+        int pointer = 0;
+        bool held = false, release = false;
+        float velocity = 0, target = 0;
+        float pending = 0, sample = 0, sampleTime = 0, previousSample = 0, currentSample = 0;
+        void advance(float& offset, float range, float overscroll, float dt);
+    };
+    struct ThumbFade {
+        std::optional<int> pointer;
+        float alpha = 1;
+    };
+    std::unordered_map<std::string, ScrollGesture> scroll_gestures;
+    std::unordered_map<std::string, ThumbFade> thumb_fades;
+    bool update_scroll(const frame& scene, double dt);
+    bool scrolling() const;
+    void reset_scroll_motion(const std::string& path, float offset);
+
     struct edit_session {
         std::string text;
         std::size_t caret = 0, anchor = 0;
@@ -37,7 +56,9 @@ class widget_state {
 
     std::unordered_map<std::string, edit_session> edits;
 
-    std::vector<binding_write> apply(const frame& scene, const input_event& event);
+    std::vector<binding_write> apply(const frame& scene, const input_event& event,
+                                     const engine::UiServices& services, std::vector<input_event>* notifications);
+    input_event edit_notification(const frame& scene, const control& node, input_phase phase) const;
     using key_set = std::unordered_set<hashed_view, hashed_view_hash, hashed_view_equal>;
     void prune(const key_set& previous, const key_set& live);
     void cycle(const frame& scene, std::string_view action);
@@ -50,7 +71,7 @@ class widget_state {
     std::unordered_map<std::string, binding_write> local_writes;
     const value* get(const control& node, std::string_view key) const;
     std::optional<binding_write> write(const control& node, std::string_view key, value data);
-    edit_session& session(const control& node);
+    edit_session& session(const frame& scene, std::size_t index);
     void project(const control& node, edit_session& state);
 };
 

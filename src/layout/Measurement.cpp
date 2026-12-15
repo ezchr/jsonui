@@ -102,7 +102,7 @@ void Evaluator::MeasureLabel(LNode& n, float wrap, float& iw, float& ih) {
     const auto font = LabelFont(n);
     int lines = 1;
     float width = 0;
-    LayoutText(plain, scale, font, wrap, lines, width);
+    LayoutText(plain, scale, font, wrap, lines, width, n.bag.Find("#edit_wrap_long_words"));
     iw = LabelDefaultWidth(width, font == FontKind::Bitmap);
     ih = plain.empty() && !n.bag.Find("#edit_display_text") ? 0.f :
          std::max(0.f, static_cast<float>(lines) * LineHeight(scale, font) +
@@ -222,7 +222,7 @@ float Evaluator::LineHeight(float scale, FontKind font) const {
 }
 
 void Evaluator::LayoutText(const std::string& text, float scale, FontKind font, float wrapWidth, int& lines,
-                           float& width) const {
+                           float& width, bool breakLongWords) const {
     lines = 1;
     width = 0;
     if (text.empty())
@@ -231,7 +231,7 @@ void Evaluator::LayoutText(const std::string& text, float scale, FontKind font, 
         return Measure(s, scale, font);
     };
     const std::vector<std::string> wrapped =
-        WrapLabelText(text, Known(wrapWidth) && wrapWidth > 0 ? wrapWidth : 0.0f, measure);
+        WrapLabelText(text, Known(wrapWidth) && wrapWidth > 0 ? wrapWidth : 0.0f, measure, breakLongWords);
     lines = std::max<int>(1, static_cast<int>(wrapped.size()));
     for (const std::string& l : wrapped)
         width = std::max(width, measure(l));

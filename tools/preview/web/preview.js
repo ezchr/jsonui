@@ -83,7 +83,8 @@ let sourceEditor = createEditor({
     }
 });
 const events = [];
-const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave', 'select', 'deselect'];
+const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave', 'select', 'deselect', 'text submit', 'text selection',
+    'gesture begin', 'gesture move', 'gesture end', 'gesture cancel'];
 function write(path, bytes) {
     if (!path.startsWith('/') || path.split('/').some(p => p === '..') || /[\\\0]/.test(path))
         throw Error('Unsafe pack path');
@@ -1015,7 +1016,6 @@ function point(event) {
         (event.clientY - rect.top) * virtualHeight / Math.max(1, rect.height) / scale];
 }
 const editor = $('text-input');
-const touchPointers = new Map();
 let composing = false;
 function syncTextFocus() {
     editingNow = !!call('text_focus', 'number');
@@ -1027,46 +1027,27 @@ function syncTextFocus() {
         stage.focus({ preventScroll: true });
     }
 }
+function routePointer(event, phase) {
+    inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number', 'number'],
+        [phase, event.pointerId, ...point(event), Number(event.pointerType === 'touch')]));
+}
 for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercancel', 2],
     ['pointermove', 3], ['pointerleave', 4]]) {
     stage.addEventListener(name, event => {
         if (engineStopped || busy || !selected)
             return;
         if (phase === 0) {
-            if (event.pointerType === 'touch') {
-                const [x, y] = point(event);
-                touchPointers.set(event.pointerId, { x, y, start: y, scrolling: false });
-            }
             stage.focus({ preventScroll: true });
             try { stage.setPointerCapture(event.pointerId); } catch { /* capture may be unavailable */ }
         }
-        const touch = touchPointers.get(event.pointerId);
-        if (touch && phase === 3) {
-            const [, y] = point(event);
-            if (touch.scrolling || Math.abs(y - touch.start) > 5) {
-                const raw = call('pan', 'string', ['number', 'number', 'number'], [touch.x, touch.start, touch.y - y]);
-                if (raw && JSON.parse(raw).length) {
-                    if (!touch.scrolling) inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
-                    touch.scrolling = true;
-                    inputResult(raw);
-                }
-                touch.y = y;
-                if (touch.scrolling) return;
-            }
-        }
-        if (touch && (phase === 1 || phase === 2)) {
-            touchPointers.delete(event.pointerId);
-            if (touch.scrolling) return;
-        }
-        inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [phase, event.pointerId, ...point(event)]));
+        routePointer(event, phase);
         if (phase === 0 || phase === 1)
             syncTextFocus();
     });
 }
 stage.addEventListener('lostpointercapture', event => {
-    touchPointers.delete(event.pointerId);
-    if (engineStopped || !selected || busy) return;
-    inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
+    if (!engineStopped && selected && !busy)
+        routePointer(event, 2);
 });
 // Edit-box commands (engine edit_key order): left, right, up, down, home, end, backspace,
 // delete, enter, select all, escape, submit.

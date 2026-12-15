@@ -53,6 +53,8 @@ struct control {
     std::vector<std::string> wheel_states;
     std::optional<float> slider_progress_ratio;
     std::optional<std::array<float, 4>> nine_slice_override;
+    bool scroll_gesture = false, scroll_gesture_motion = false, touch_scrollbar = false;
+    std::string text_binding;
 };
 
 enum class command_kind { image, label, custom };

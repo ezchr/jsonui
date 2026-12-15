@@ -158,7 +158,7 @@ class Evaluator {
     void WrapFinal(LNode& n);
 
     void WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
-                   std::vector<std::string>& out) const;
+                   std::vector<std::string>& out, bool breakLongWords) const;
 
     bool Lookup(const LNode& n, const std::string& name, const Vars* vars, json::Value& out) const;
 
@@ -252,7 +252,7 @@ class Evaluator {
     float LineHeight(float scale, FontKind font) const;
 
     void LayoutText(const std::string& text, float scale, FontKind font, float wrapWidth, int& lines,
-                    float& width) const;
+                    float& width, bool breakLongWords) const;
 
     void ClampSize(const LNode& n, float pw, float ph, float& w, float& h, int onlyAxis = -1) const;
 

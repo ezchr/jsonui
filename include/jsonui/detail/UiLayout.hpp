@@ -209,6 +209,8 @@ struct UiServices {
     std::uint64_t contentGeneration = 0;
     float scrollOffset = 0;
     const std::unordered_map<std::string, float>* scrollOffsets = nullptr;
+    std::function<bool(const std::string&)> scrollElastic;
+    std::function<std::optional<float>(const std::string&)> touchScrollbarAlpha;
 
     std::function<const Vars*(std::string_view)> controlProperties;
 
@@ -236,6 +238,8 @@ struct UiServices {
     // Scroll ranges from the previous layout (for jump_to_bottom_on_update) and offsets the
     // layout itself decided this pass (written back to the widget state).
     const std::unordered_map<std::string, float>* scrollRanges = nullptr;
+    const std::unordered_set<std::string>* scrollForceLatched = nullptr;
+    std::unordered_set<std::string>* scrollForceWrites = nullptr;
     std::unordered_map<std::string, float>* scrollWrites = nullptr;
     // Host data is a read-only snapshot for the duration of one evaluation.
     // Opt in when callbacks are pure; never reuse these reads between frames.
@@ -329,6 +333,7 @@ struct LNode {
     float scrollTrackTop = 0, scrollTrackHeight = 0, scrollMax = 0;
     float scrollTrackX = 0, scrollTrackWidth = 0;
     float scrollOffset = 0, scrollRange = 0;
+    bool scrollGesture = false, scrollGestureMotion = false, touchScrollbar = false;
     float scrollViewportLength = 0;
     bool scrollContent = false;
     bool scrollHorizontal = false;

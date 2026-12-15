@@ -156,17 +156,19 @@ void activate(screen next, value data) {
 }
 
 const char* events(const std::vector<input_event>& list) {
-    active->apply_input(list);
+    auto notifications = active->apply_input_and_collect(list);
     auto result = value::MakeArray();
-    for (const auto& event : list) {
+    const auto append = [&](const input_event& event) {
         auto v = value::MakeObject();
         v.Set("phase", value(int(event.phase)));
         v.Set("path", value(event.path));
         v.Set("action", value(event.action));
         v.Set("index", value(event.index));
         v.Set("collection", value(event.collection));
-        if (!event.text.empty())
+        if (!event.text.empty() || event.phase == input_phase::text_submit)
             v.Set("text", value(event.text));
+        if (event.phase == input_phase::text_selection)
+            v.Set("value", event.data);
         if (event.command >= 0)
             v.Set("command", value(event.command));
         if (!event.property.empty()) {
@@ -174,7 +176,12 @@ const char* events(const std::vector<input_event>& list) {
             v.Set("value", event.data);
         }
         result.Push(std::move(v));
-    }
+    };
+    for (const auto& event : list)
+        if (event.phase != input_phase::text_submit)
+            append(event);
+    for (const auto& event : notifications)
+        append(event);
     return answer(std::move(result));
 }
 }
@@ -409,9 +416,13 @@ EXPORT const char* jsonui_preview_frame_compact(float width, float height, doubl
     return preview_frame(width, height, dt, false);
 }
 
-EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y) {
+EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y, int touch) {
     if (!active)
         return nullptr;
+    if (phase == 0) {
+        if (active->set_input_mode(touch ? input_mode::touch : input_mode::keyboard_mouse))
+            events(::input.leave());
+    }
     const auto& scene = active->layout(viewport);
     if (phase == 0)
         return events(::input.press(scene, pointer, x, y));
@@ -517,17 +528,6 @@ EXPORT const char* jsonui_preview_selection() {
         break;
     }
     return response.c_str();
-}
-
-// Touch drag scrolling: a delta in GUI units applied to the scroll view under the point.
-EXPORT const char* jsonui_preview_pan(float x, float y, float delta) {
-    if (!active)
-        return nullptr;
-    const auto& scene = active->layout(viewport);
-    auto list = ::input.scroll(scene, x, y, 1);
-    for (auto& e : list)
-        e.wheel = delta;
-    return events(list);
 }
 
 EXPORT int jsonui_preview_platform(const char* name) {

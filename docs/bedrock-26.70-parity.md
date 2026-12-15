@@ -514,3 +514,11 @@ IDA shows that the Windows color animation reads both endpoints through the shar
 The installed gamma calibration UI marks its samples with `color_corrected`. IDA shows the image draw path passing this flag with the submitted quad, and the renderer schedules a named color-corrected UI pass and blit. The ordering and color transformation across the full display pipeline remain open.
 
 The current scope allows code, local tests, and read-only analysis of installed data and IDA. Visual and interactive comparisons in a running client remain pending.
+
+## Touch and editing on upstream main
+
+The merged runtime routes Touch pointers through the same input router as native hosts. Mapped scroll views capture each pointer independently across nested listeners. The authored regressions cover the five-unit tap threshold, axis locking, bound motion enablement during a hold, fling, elastic settling, direct repositioning during a hold, and thumb artwork visibility and opacity. The browser bridge forwards pointer events to that path.
+
+The editor keeps caret and selection positions in UTF-8 byte offsets. Direct input rejects a candidate that exceeds the limit, while full-field replacement shortens the value to fit. Geometry-constrained fields use the linked label's metrics and long-word wrapping. Selection and submission notifications carry the authored field name and the named collection row when available. The regressions cover Unicode edits, constrained multiline replacement, placeholder transitions, selection on a touch tap, feedback from host bindings, and write-through to a linked label with a custom text property.
+
+An offline smoke test mounted the installed common text box and scrolling panel. The text box updated the bound display and submitted the current contents. The scrolling panel measured a 300-unit range and moved 12.4924 units after a ten-unit gesture and a 50 ms tick. Live client input arbitration, OS keyboard and IME behavior, and visual parity remain outside this offline coverage.

@@ -155,10 +155,20 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
     control.cycle_pages = n.cyclePages;
     control.wheel_slice = n.wheelSlice;
     control.wheel_states = n.wheelStates;
+    control.scroll_gesture = n.scrollGesture;
+    control.scroll_gesture_motion = n.scrollGestureMotion;
+    control.touch_scrollbar = n.touchScrollbar;
     control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
     control.scroll_max = n.scrollMax;
     if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
         control.binding_specs = n.src->bindings;
+    if (n.bag.Find("#edit_display_text")) {
+        const auto* source = n.src->props.Find("text");
+        if (source && source->IsString() && source->StringOrEmpty().starts_with('#')) {
+            control.text_binding = source->StringOrEmpty();
+            control.binding_specs = n.src->bindings;
+        }
+    }
     if (draw_subtree) {
         const bool outside = clipping && mask && outside_mask_for_batch(*mask, bounds);
         if (clipping || n.IsImage() || n.IsLabel() || n.type == "custom")
@@ -246,6 +256,7 @@ struct screen::impl {
     bindings environmentOverrides;
     bindings compiledGlobals;
     std::unordered_map<std::string, float> scroll_ranges;
+    std::unordered_set<std::string> scroll_force_latched;
     std::vector<sound_event> sounds;
     engine::AnimHost anim;
     clip_event_state clipEvents;
@@ -656,15 +667,31 @@ bool screen::notify_sprites_rendered(std::size_t frame_revision, std::span<const
 void screen::set_control_property(std::string_view path, std::string_view property, value v) {
     if (!property.starts_with('#'))
         throw std::invalid_argument("jsonui: control property must start with #");
+    if (property == "#force_scroll_to_end")
+        p->scroll_force_latched.erase(std::string(path));
     p->widgets.set(path, property, std::move(v));
     p->dirty = true;
 }
 
 void screen::apply_input(const std::vector<input_event>& events) {
+    apply_input_impl(events, nullptr);
+}
+
+std::vector<input_event> screen::apply_input_and_collect(const std::vector<input_event>& events) {
+    std::vector<input_event> notifications;
+    apply_input_impl(events, &notifications);
+    return notifications;
+}
+
+void screen::apply_input_impl(const std::vector<input_event>& events, std::vector<input_event>* notifications) {
     if (!events.empty())
         evaluate_pending_sheet_updates();
+    auto svc = p->svc;
+    if (!svc.fonts && !svc.textWidth)
+        svc.fonts = p->fonts;
+    svc.guiScale = p->gui_scale;
     for (const auto& event : events) {
-        for (auto& write : p->widgets.apply(p->output, event)) {
+        for (auto& write : p->widgets.apply(p->output, event, svc, notifications)) {
             if (write.collection.empty()) {
                 if (assign(p->data.global, write.name, std::move(write.data)) &&
                     p->report.structuralBindings.contains(write.name))
@@ -721,6 +748,8 @@ void screen::update(double dt) {
     if (end > p->anim.now && (p->dirty || p->anim.animating))
         p->anim.pendingUpdates.push_back({p->anim.now, end});
     p->anim.now = end;
+    if (p->widgets.update_scroll(p->output, dt))
+        p->dirty = true;
     if (dt > 0 && p->anim.animating)
         p->dirty = true;
 }
@@ -792,6 +821,11 @@ const frame& screen::layout(extent viewport) {
     for (const auto& [path, offset] : p->widgets.scroll_offsets)
         offsets.insert_or_assign(path, offset);
     svc.scrollOffsets = &offsets;
+    svc.scrollElastic = [&](const std::string& path) { return p->widgets.scroll_gestures.contains(path); };
+    svc.touchScrollbarAlpha = [&](const std::string& path) -> std::optional<float> {
+        const auto it = p->widgets.thumb_fades.find(path);
+        return it == p->widgets.thumb_fades.end() ? std::nullopt : std::optional<float>(it->second.alpha);
+    };
     auto radios = svc.radioSelection ? *svc.radioSelection : std::unordered_map<std::string, int>{};
     for (const auto& [group, index] : p->widgets.radio_selection)
         radios.insert_or_assign(group, index);
@@ -851,7 +885,10 @@ const frame& screen::layout(extent viewport) {
         return v.IsObject() || !fallback ? v : fallback(name, ns);
     };
     std::unordered_map<std::string, float> writes;
+    std::unordered_set<std::string> forced;
     svc.scrollRanges = &p->scroll_ranges;
+    svc.scrollForceLatched = &p->scroll_force_latched;
+    svc.scrollForceWrites = &forced;
     svc.scrollWrites = &writes;
     p->output.viewport = viewport;
     p->output.mode = p->mode;
@@ -899,11 +936,12 @@ const frame& screen::layout(extent viewport) {
     previous.clear();
     p->cache.ReleaseRetired();
     p->scroll_ranges.clear();
+    p->scroll_force_latched = std::move(forced);
     for (auto& [key, v] : writes) {
         if (key.starts_with("\x01range:"))
             p->scroll_ranges[key.substr(7)] = v;
         else
-            p->widgets.scroll_offsets[key] = v;
+            p->widgets.reset_scroll_motion(key, v);
     }
     std::stable_sort(p->output.draws.begin(), p->output.draws.end(), [&](auto a, auto b) {
         return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
@@ -919,7 +957,7 @@ const build_report& screen::report() const {
 }
 
 bool screen::animating() const {
-    return p->anim.animating;
+    return p->anim.animating || p->widgets.scrolling();
 }
 
 size_t screen::evaluation_count() const {

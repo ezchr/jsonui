@@ -156,6 +156,8 @@ class screen {
     std::vector<sound_event> take_sounds();
 
     void apply_input(const std::vector<input_event>& events);
+    // Returns edit selection and submission notifications in dispatch order.
+    std::vector<input_event> apply_input_and_collect(const std::vector<input_event>& events);
     void set_control_property(std::string_view path, std::string_view property, value v);
     void update(double elapsed_seconds);
     void invalidate();
@@ -168,6 +170,7 @@ class screen {
   private:
     friend class context;
     void evaluate_pending_sheet_updates();
+    void apply_input_impl(const std::vector<input_event>& events, std::vector<input_event>* notifications);
     struct impl;
     explicit screen(std::unique_ptr<impl>);
     std::unique_ptr<impl> p;

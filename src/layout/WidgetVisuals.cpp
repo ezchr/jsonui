@@ -149,8 +149,25 @@ void ApplyWidgetVisuals(LNode& node, bool hostPresentation) {
         const auto target = node.Str("text_control", "display_text");
         const auto placeholder = node.Str("place_holder_control", "place_holder_control");
         const auto* field = node.bag.Find("#property_field");
-        const std::string text = field && field->IsString() ? field->StringOrEmpty() : std::string();
+        auto text = field && field->IsString() ? field->StringOrEmpty() : std::string();
+        if (!field || !field->IsString()) {
+            const auto find = [&](const auto& self, const LNode& parent) -> const LNode* {
+                for (const auto& child : parent.kids) {
+                    if (child->id == target && child->type == "label")
+                        return child.get();
+                    if (child->type != "edit_box")
+                        if (const auto* label = self(self, *child))
+                            return label;
+                }
+                return nullptr;
+            };
+            if (const auto* label = find(find, node))
+                text = label->text;
+        }
+        node.text = text;
         const bool selected = state(node, "#edit_selected");
+        if (!node.bag.Find("#text_edit_selected"))
+            node.bag.Set("#text_edit_selected", json::Value(selected));
         const auto copy = [&](LNode& label, const char* key) {
             if (const auto* v = node.bag.Find(key))
                 label.bag.Set(key, *v);
@@ -173,14 +190,20 @@ void ApplyWidgetVisuals(LNode& node, bool hostPresentation) {
                         changed = true;
                     }
                     child->bag.Set("#edit_display_text", json::Value(child->text));
+                    if (node.Bool("constrain_to_rect", false)) {
+                        child->p.Set("hide_hyphen", json::Value(true));
+                        child->bag.Set("#edit_wrap_long_words", json::Value(true));
+                    }
                     copy(*child, "#edit_caret");
                     copy(*child, "#edit_anchor");
                     child->bag.Set("#edit_selected", json::Value(selected));
                 } else if (child->id == placeholder) {
                     child->paint = text.empty() && !selected;
-                    if (child->paint && child->type == "label" && selected)
-                        child->paint = false;
-                } else {
+                    if (child->paint && child->type == "label" && hover) {
+                        const auto* color = node.p.Find("place_holder_text_hover_color");
+                        child->p.Set("color", color ? *color : json::Value(1.0));
+                    }
+                } else if (child->type != "edit_box") {
                     changed |= self(self, *child);
                 }
             }

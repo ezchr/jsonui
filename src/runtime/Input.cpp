@@ -64,11 +64,33 @@ std::optional<mapping_view> read_mapping(const value& mapping) {
                         mapping_flag(mapping, "consume_event", true)};
 }
 
+bool mode_matches(const value& entry, input_mode mode) {
+    const auto* filter = entry.Find("input_mode_condition");
+    if (!filter)
+        return true;
+    const auto condition = filter->StringOrEmpty();
+    const bool gamepad = mode == input_mode::gamepad || mode == input_mode::gamepad_and_mouse;
+    return (condition != "gamepad" || gamepad) && (condition != "not_gamepad" || !gamepad);
+}
+
 std::span<const value> mappings_of(const control& c) {
     const auto* mappings = c.properties.Find("button_mappings");
     if (!mappings || !mappings->IsArray())
         return {};
     return mappings->ArrayOrEmpty();
+}
+
+bool edit_interaction(const control& c, std::string_view source, input_mode mode, bool selecting) {
+    for (const auto& entry : mappings_of(c)) {
+        const auto mapping = read_mapping(entry);
+        if (mapping && mapping->from == source && mode_matches(entry, mode))
+            return selecting ? mapping->select : mapping->deselect;
+    }
+    return true;
+}
+
+bool edit_allows_newline(const control& c) {
+    return mapping_flag(c.properties, "enabled_newline", mapping_flag(c.properties, "multiline", false));
 }
 
 input_event event(const control& c, input_phase phase, int pointer = 0, float x = 0, float y = 0) {
@@ -186,9 +208,18 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
         e.action = property(*c, "slider_track_button");
         return {std::move(e)};
     }
+    if (held.kind == capture_kind::button && held.event.place_caret && editing_ == c->path) {
+        if (x == held.start_x && y == held.start_y)
+            return {};
+        held.start_x = x;
+        held.start_y = y;
+        auto selection = event(*c, input_phase::change, held.event.pointer, x, y);
+        selection.place_caret = selection.extend = true;
+        return {std::move(selection)};
+    }
     if (held.kind == capture_kind::button) {
         // A press that travels inside a touch-mode scroll view becomes a content drag (gesture scrolling).
-        if (std::hypot(x - held.start_x, y - held.start_y) < 4)
+        if (scene.mode == input_mode::touch || std::hypot(x - held.start_x, y - held.start_y) < 4)
             return {};
         const control* view = owner(scene, c, "scroll_view");
         const auto* touch = view ? view->properties.Find("touch_mode") : nullptr;
@@ -207,7 +238,6 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
         const auto displacement = c->scroll_horizontal ? x - held.start_x : y - held.start_y;
         const float offset =
             std::clamp(static_cast<float>(held.last_value) - displacement, 0.f, c->scroll_range);
-        held.moved = true;
         if (std::abs(offset - c->scroll_offset) <= 1.e-5f)
             return {};
         return {change(*c, "#scroll_offset", value(double(offset)), held.event.pointer, x, y)};
@@ -234,20 +264,24 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
 std::vector<input_event> input_router::press(const frame& scene, int pointer, float x, float y) {
     auto events = cancel(pointer);
     const auto* hit = target(scene, x, y);
-    if (!editing_.empty() && (!hit || hit->path != editing_))
-        events.push_back({input_phase::deselect, std::exchange(editing_, {})});
+    if (scene.mode != input_mode::touch && !editing_.empty() && (!hit || hit->path != editing_))
+        append(events, select_edit(scene, false));
     if (const auto* c = hit) {
         if (detail::focusable(*c))
             append(events, focus(scene, c));
-        if (c->type == "edit_box" && c->enabled && editing_ != c->path) {
-            editing_ = c->path;
-            events.push_back(event(*c, input_phase::select, pointer, x, y));
-        }
         capture held;
         held.event = event(*c, input_phase::press, pointer, x, y);
+        if (scene.mode != input_mode::touch && c->type == "edit_box" &&
+            edit_interaction(*c, "button.menu_select", scene.mode, true)) {
+            if (editing_ != c->path && editing_.empty()) {
+                editing_ = c->path;
+                events.push_back(event(*c, input_phase::select, pointer, x, y));
+            }
+            held.event.place_caret = editing_ == c->path;
+        }
         held.kind = c->type == "slider"          ? capture_kind::slider
                     : c->scroll_track.height > 0 ? capture_kind::scrollbar
-                    : c->type == "scroll_view" && c->properties.Find("touch_mode") &&
+                    : scene.mode != input_mode::touch && c->type == "scroll_view" && c->properties.Find("touch_mode") &&
                             c->properties.Find("touch_mode")->BoolOr(false)
                         ? capture_kind::pan
                         : capture_kind::button;
@@ -286,11 +320,98 @@ std::vector<input_event> input_router::press(const frame& scene, int pointer, fl
         auto& stored = captures_.insert_or_assign(pointer, std::move(held)).first->second;
         append(events, drag(scene, stored, x, y));
     }
+    if (scene.mode == input_mode::touch && std::isfinite(x) && std::isfinite(y)) {
+        auto [it, inserted] = captures_.try_emplace(pointer);
+        if (inserted)
+            it->second.event = {input_phase::press, {}, {}, {}, -1, pointer};
+        begin_gestures(scene, it->second, hit, pointer, x, y, events);
+        if (inserted && it->second.gestures.empty())
+            captures_.erase(it);
+    }
     return events;
+}
+
+void input_router::begin_gestures(const frame& scene, capture& held, const control* hit, int pointer, float x,
+                                  float y, std::vector<input_event>& out) {
+    held.gesture_x = x;
+    held.gesture_y = y;
+    const auto modal = detail::modal_boundary(scene);
+    const auto* thumbOwner = held.kind == capture_kind::scrollbar ? owner(scene, hit, "scroll_view") : nullptr;
+    const auto independent = [](const control& scroll) {
+        return mapping_flag(scroll.properties, "always_listen_to_input", false) &&
+               mapping_flag(scroll.properties, "always_handle_pointer", false);
+    };
+    const auto qualifies = [&](std::size_t index) {
+        const auto& scroll = scene.controls[index];
+        if (!scroll.enabled || (!scroll.scroll_gesture && !scroll.touch_scrollbar) ||
+            !detail::within(scene, index, modal) || !detail::clipped_bounds(scroll).contains(x, y))
+            return false;
+        const auto action = property(scroll, "scrollbar_touch_button");
+        return !action.empty() && std::ranges::any_of(mappings_of(scroll), [&](const auto& entry) {
+            const auto mapped = read_mapping(entry);
+            return mapped && mapped->from == "button.menu_select" && mapped->to == action &&
+                   mode_matches(entry, scene.mode);
+        });
+    };
+    const auto begin = [&](const control& scroll) {
+        for (const auto& [id, capture] : captures_)
+            if (std::ranges::find(capture.gestures, scroll.path, &scroll_capture::path) != capture.gestures.end())
+                return;
+        held.gestures.push_back({scroll.path, &scroll == thumbOwner});
+        out.push_back(event(scroll, input_phase::scroll_gesture_begin, pointer, x, y));
+    };
+    if (hit && held.kind != capture_kind::slider) {
+        for (auto index = detail::find_path(scene, hit->path); index != no_control;
+             index = detail::parent_of(scene, index)) {
+            if (!qualifies(index))
+                continue;
+            const auto& scroll = scene.controls[index];
+            if (!independent(scroll))
+                begin(scroll);
+            break;
+        }
+    }
+    for (std::size_t i = 0; i < scene.controls.size(); ++i)
+        if (independent(scene.controls[i]) && qualifies(i))
+            begin(scene.controls[i]);
+}
+
+void input_router::move_gestures(const frame& scene, capture& held, float x, float y,
+                                 std::vector<input_event>& out) {
+    if (!std::isfinite(x) || !std::isfinite(y))
+        return;
+    const float dx = std::exchange(held.gesture_x, x) - x;
+    const float dy = std::exchange(held.gesture_y, y) - y;
+    for (auto& gesture : held.gestures) {
+        const auto* scroll = lookup(scene, gesture.path);
+        if (!scroll || gesture.direct_thumb || !scroll->scroll_gesture_motion ||
+            !mapping_flag(scroll->properties, "hover_enabled", true))
+            continue;
+        const float delta = scroll->scroll_horizontal ? dx : dy;
+        if (delta == 0.f || !std::isfinite(delta))
+            continue;
+        gesture.distance += std::abs(delta);
+        held.swiped |= gesture.distance > 5.f;
+        auto movement = event(*scroll, input_phase::scroll_gesture_move, held.event.pointer, x, y);
+        movement.wheel = delta;
+        out.push_back(std::move(movement));
+    }
+}
+
+void input_router::end_gestures(const capture& held, input_phase phase, std::vector<input_event>& out) {
+    for (const auto& gesture : held.gestures)
+        out.push_back({phase, gesture.path, {}, {}, -1, held.event.pointer});
 }
 
 std::vector<input_event> input_router::move(const frame& scene, int pointer, float x, float y) {
     std::vector<input_event> events;
+    if (scene.mode == input_mode::touch) {
+        if (auto it = captures_.find(pointer); it != captures_.end()) {
+            move_gestures(scene, it->second, x, y, events);
+            append(events, drag(scene, it->second, x, y));
+        }
+        return events;
+    }
     const auto modal = detail::modal_boundary(scene);
     std::vector<const control*> candidates;
     for (std::size_t index = 0; index < scene.controls.size(); ++index) {
@@ -371,15 +492,35 @@ std::vector<input_event> input_router::release(const frame& scene, int pointer, 
         return {};
     auto held = std::move(it->second);
     captures_.erase(it);
+    std::vector<input_event> result;
+    move_gestures(scene, held, x, y, result);
+    end_gestures(held, input_phase::scroll_gesture_end, result);
+    if (held.event.path.empty())
+        return result;
     const auto* c = lookup(scene, held.event.path);
-    if (!c) {
+    if (!c || held.swiped) {
         held.event.phase = input_phase::cancel;
-        return {std::move(held.event)};
+        result.push_back(std::move(held.event));
+        return result;
     }
-    auto result = drag(scene, held, x, y);
-    result.push_back(event(*c, input_phase::release, pointer, x, y));
+    append(result, drag(scene, held, x, y));
+    c = lookup(scene, held.event.path);
+    auto released = event(*c, input_phase::release, pointer, x, y);
+    const auto* under = target(scene, x, y);
+    if (scene.mode == input_mode::touch && under && under->path == c->path && held.kind == capture_kind::button) {
+        if (!editing_.empty() && editing_ != c->path)
+            append(result, select_edit(scene, false));
+        if (c->type == "edit_box" && edit_interaction(*c, "button.menu_select", scene.mode, true)) {
+            if (editing_.empty()) {
+                editing_ = c->path;
+                result.push_back(event(*c, input_phase::select, pointer, x, y));
+            }
+            released.place_caret = editing_ == c->path;
+        }
+    }
+    result.push_back(std::move(released));
     if (held.kind == capture_kind::button) {
-        if (const auto* under = target(scene, x, y); under && under->path == c->path && c->type != "edit_box") {
+        if (under && under->path == c->path && c->type != "edit_box") {
             if (c->type == "selection_wheel") {
                 if (const auto slice = detail::wheel_pointer_slice(*c, x, y); slice >= 0)
                     result.push_back(wheel_event(*c, input_phase::activate, slice, "select_button_name", pointer, x, y));
@@ -395,10 +536,14 @@ std::vector<input_event> input_router::cancel(int pointer) {
     auto it = captures_.find(pointer);
     if (it == captures_.end())
         return {};
-    auto result = std::move(it->second.event);
+    std::vector<input_event> result;
+    end_gestures(it->second, input_phase::scroll_gesture_cancel, result);
+    if (!it->second.event.path.empty()) {
+        it->second.event.phase = input_phase::cancel;
+        result.push_back(std::move(it->second.event));
+    }
     captures_.erase(it);
-    result.phase = input_phase::cancel;
-    return {std::move(result)};
+    return result;
 }
 
 std::vector<input_event> input_router::navigate(const frame& scene, focus_direction direction) {
@@ -413,8 +558,9 @@ std::vector<input_event> input_router::navigate(const frame& scene, focus_direct
         case focus_direction::down:
             return key(scene, edit_key::down);
         default: {
-            std::vector<input_event> out{{input_phase::deselect, std::exchange(editing_, {})}};
-            append(out, navigate(scene, direction));
+            auto out = select_edit(scene, false);
+            if (editing_.empty())
+                append(out, navigate(scene, direction));
             return out;
         }
         }
@@ -518,9 +664,10 @@ std::vector<input_event> input_router::activate(const frame& scene) {
     if (!c || !detail::focusable(*c))
         return {};
     if (c->type == "edit_box") {
-        if (editing_ == c->path)
-            return key(scene, edit_key::enter);
-        return select_edit(scene, true);
+        const bool selecting = editing_ != c->path;
+        if (!edit_interaction(*c, "button.menu_ok", scene.mode, selecting))
+            return {};
+        return select_edit(scene, selecting);
     }
     if (c->type == "selection_wheel") {
         if (c->wheel_slice < 0)
@@ -534,14 +681,22 @@ std::vector<input_event> input_router::select_edit(const frame& scene, bool sele
     if (!selected) {
         if (editing_.empty())
             return {};
+        if (const auto* c = lookup(scene, editing_)) {
+            const bool authored = mapping_flag(c->properties, "can_be_deselected", true);
+            if (!mapping_flag(c->property_bag, "#can_be_deselected", authored))
+                return {};
+        }
         return {{input_phase::deselect, std::exchange(editing_, {})}};
     }
     const auto* c = lookup(scene, focus_);
     if (!c || c->type != "edit_box" || editing_ == c->path)
         return {};
     std::vector<input_event> out;
-    if (!editing_.empty())
-        out.push_back({input_phase::deselect, std::exchange(editing_, {})});
+    if (!editing_.empty()) {
+        append(out, select_edit(scene, false));
+        if (!editing_.empty())
+            return out;
+    }
     editing_ = c->path;
     out.push_back(event(*c, input_phase::select));
     return out;
@@ -556,9 +711,24 @@ std::vector<input_event> input_router::text(const frame& scene, std::string_view
     const auto* c = lookup(scene, editing_);
     if (!c || c->type != "edit_box")
         return out;
-    auto result = event(*c, input_phase::text);
+    const bool submit = (text.starts_with('\r') || text.starts_with('\n')) && !edit_allows_newline(*c);
+    auto result = event(*c, submit ? input_phase::text_submit : input_phase::text);
     result.text = text;
     out.push_back(std::move(result));
+    return out;
+}
+
+std::vector<input_event> input_router::replace_text(const frame& scene, std::string_view text) {
+    std::vector<input_event> out;
+    if (editing_.empty())
+        out = select_edit(scene, true);
+    const auto* c = lookup(scene, editing_);
+    if (!c || c->type != "edit_box")
+        return out;
+    auto replacement = event(*c, input_phase::text);
+    replacement.text = text;
+    replacement.replace_text = true;
+    out.push_back(std::move(replacement));
     return out;
 }
 
@@ -577,23 +747,15 @@ std::vector<input_event> input_router::key(const frame& scene, edit_key command,
     const auto* c = editing_.empty() ? nullptr : lookup(scene, editing_);
     if (!c || c->type != "edit_box")
         return {};
-    std::vector<input_event> out;
-    const auto* newline = c->properties.Find("enabled_newline");
-    const bool multiline = newline && newline->BoolOr(false);
-    if (command == edit_key::escape || command == edit_key::submit ||
-        (command == edit_key::enter && !multiline)) {
-        auto finish = event(*c, input_phase::text);
-        finish.command = static_cast<int>(edit_key::submit);
-        out.push_back(std::move(finish));
-        out.push_back({input_phase::deselect, std::exchange(editing_, {})});
-        return out;
-    }
+    if (command == edit_key::escape)
+        return select_edit(scene, false);
+    if (command == edit_key::submit || (command == edit_key::enter && !edit_allows_newline(*c)))
+        return {event(*c, input_phase::text_submit)};
     auto result = event(*c, input_phase::text);
     result.command = static_cast<int>(command);
     result.erase = command == edit_key::backspace;
     result.extend = extend;
-    out.push_back(std::move(result));
-    return out;
+    return {std::move(result)};
 }
 
 std::vector<input_event> input_router::button(const frame& scene, std::string_view id, bool down) {
@@ -607,7 +769,8 @@ std::vector<input_event> input_router::button(const frame& scene, std::string_vi
             continue;
         for (const auto& entry : mappings_of(node)) {
             const auto mapping = read_mapping(entry);
-            if (!mapping || mapping->from != id || (down ? !mapping->select : !mapping->deselect))
+            if (!mapping || mapping->from != id || !mode_matches(entry, scene.mode) ||
+                (down ? !mapping->select : !mapping->deselect))
                 continue;
             if (!down && mapping->select && !entry.Find("handle_deselect"))
                 continue; // by default a mapping fires once, when the button goes down
@@ -665,14 +828,22 @@ std::vector<input_event> input_router::reconcile(const frame& scene) {
         return true;
     });
     for (auto it = captures_.begin(); it != captures_.end();) {
-        if (lookup(scene, it->second.event.path)) {
-            ++it;
-            continue;
+        auto& held = it->second;
+        std::erase_if(held.gestures, [&](const auto& gesture) {
+            if (scene.mode == input_mode::touch && lookup(scene, gesture.path))
+                return false;
+            result.push_back({input_phase::scroll_gesture_cancel, gesture.path, {}, {}, -1, it->first});
+            return true;
+        });
+        if (!held.event.path.empty() && !lookup(scene, held.event.path)) {
+            held.event.phase = input_phase::cancel;
+            result.push_back(std::move(held.event));
+            held.event = {input_phase::press, {}, {}, {}, -1, it->first};
         }
-        auto cancelled = std::move(it->second.event);
-        cancelled.phase = input_phase::cancel;
-        result.push_back(std::move(cancelled));
-        it = captures_.erase(it);
+        if (held.event.path.empty() && held.gestures.empty())
+            it = captures_.erase(it);
+        else
+            ++it;
     }
     return result;
 }

@@ -464,13 +464,13 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
         LNode* thumb = nullptr;
         const auto find = [&](const auto& self, LNode& parent) -> void {
             for (auto& child : parent.kids) {
-                if (!child->visible || child->type == "scroll_view")
+                if (child->type == "scroll_view")
                     continue;
                 if (!viewport && child->id == viewportName)
                     viewport = child.get();
-                if (!track && (child->id == trackName || child->type == "scroll_track"))
+                if (child->id == trackName || (!track && child->type == "scroll_track"))
                     track = child.get();
-                if (!thumb && (child->id == thumbName || child->type == "scrollbar_box"))
+                if (child->id == thumbName || (!thumb && child->type == "scrollbar_box"))
                     thumb = child.get();
                 self(self, *child);
             }
@@ -479,7 +479,7 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
         const bool horizontal = thumb && thumb->Str("draggable") == "horizontal";
         const auto length = [horizontal](const LNode& child) { return horizontal ? child.w : child.h; };
         const auto start = [horizontal](const LNode& child) { return horizontal ? child.ax : child.ay; };
-        if (viewport && length(*viewport) > 0) {
+        if (viewport && viewport->visible && length(*viewport) > 0) {
             const float viewportLength = length(*viewport);
             float contentLength = 0;
             std::vector<LNode*> content;
@@ -508,10 +508,16 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
             }
             if (!std::isfinite(requested))
                 requested = 0;
-            // jump_to_bottom_on_update follows growing content; #force_scroll_to_end pins the end.
-            bool toEnd = false;
-            if (const auto* force = node.bag.Find("#force_scroll_to_end"); force && Truthy(*force))
-                toEnd = true;
+            // A bound force signal is consumed once, even if its source stays true between ticks.
+            const auto* force = node.bag.Find("#force_scroll_to_end");
+            const bool forceRequested = force && force->BoolOr(false);
+            bool toEnd = forceRequested &&
+                         (!services.scrollForceLatched || !services.scrollForceLatched->contains(node.instanceKey));
+            if (forceRequested && !provisional) {
+                if (services.scrollForceWrites)
+                    services.scrollForceWrites->insert(node.instanceKey);
+                node.bag.Set("#force_scroll_to_end", json::Value(false));
+            }
             if (node.Bool("jump_to_bottom_on_update", false) && services.scrollRanges) {
                 const auto previous = services.scrollRanges->find(node.instanceKey);
                 if (previous == services.scrollRanges->end() || std::abs(previous->second - range) > 1e-3f)
@@ -524,7 +530,29 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                 if (toEnd)
                     (*services.scrollWrites)[node.instanceKey] = range;
             }
-            const float offset = std::clamp(requested, 0.f, range);
+            const bool touch = node.Bool("touch_mode", false);
+            const auto fade = touch && services.touchScrollbarAlpha
+                                  ? services.touchScrollbarAlpha(node.instanceKey) : std::nullopt;
+            node.touchScrollbar = thumb && touch;
+            node.scrollGesture = track && thumb && !content.empty();
+            const auto* gesture = node.bag.Find("#gesture_control_enabled");
+            const auto integerFlag = [&](const char* key, bool fallback) {
+                const auto* p = node.p.Find(key);
+                if (!p)
+                    return fallback;
+                return p->BoolOr(p->IsInteger() ? p->IntegerOr() != 0 : fallback);
+            };
+            const bool gestureEnabled = gesture ? gesture->BoolOr(false) : integerFlag("gesture_control_enabled", false);
+            node.scrollGestureMotion = node.scrollGesture && gestureEnabled &&
+                (integerFlag("allow_scroll_even_when_content_fits", true) ||
+                 (!content.empty() && content.front()->h > viewport->h));
+            const float elastic = !toEnd && services.scrollElastic && services.scrollElastic(node.instanceKey)
+                                     ? viewportLength * .25f : 0.f;
+            const float offset = std::clamp(requested, -elastic, range + elastic);
+            if (!provisional && node.touchScrollbar) {
+                thumb->bag.Set("#is_scroll_bar_box", json::Value(true));
+                node.bag.Set("#scroll_bar_visible", json::Value(fade ? *fade > 0 : thumb->visible));
+            }
             const float positionedOffset = static_cast<float>(std::trunc(double(offset) * 8.) / 8.);
             node.scrollOffset = offset;
             node.scrollRange = range;
@@ -556,6 +584,26 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                     }
                 };
                 hide(hide, node);
+            }
+            if (!provisional && fade && thumb) {
+                thumb->visible = thumb->paint = *fade > 0;
+                const auto scaleAlpha = [&](const auto& self, LNode& child, float scale) -> void {
+                    child.alpha *= scale;
+                    child.descendantAlpha *= scale;
+                    for (auto& descendant : child.kids)
+                        self(self, *descendant, scale);
+                };
+                for (auto& child : thumb->kids) {
+                    const bool propagates = child->Bool("propagate_alpha", false) ||
+                        (child->bag.Find("#propagateAlpha") && Truthy(*child->bag.Find("#propagateAlpha")));
+                    if (propagates && child->descendantAlpha > 0) {
+                        const float scale = thumb->descendantAlpha * *fade / child->descendantAlpha;
+                        for (auto& descendant : child->kids)
+                            scaleAlpha(scaleAlpha, *descendant, scale);
+                        child->descendantAlpha = thumb->descendantAlpha * *fade;
+                    }
+                    child->alpha = thumb->descendantAlpha * *fade;
+                }
             }
             if (track && thumb && length(*track) > 0 && (horizontal ? thumb->h : thumb->w) > 0) {
                 const float trackLength = length(*track);

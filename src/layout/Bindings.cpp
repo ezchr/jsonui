@@ -154,15 +154,15 @@ void Evaluator::WrapFinal(LNode& n) {
         n.lines = services.fonts->layout_metrics(n.text, style).lines;
         return;
     }
-    WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines);
+    WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines, n.bag.Find("#edit_wrap_long_words"));
 }
 
 void Evaluator::WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
-                          std::vector<std::string>& out) const {
+                          std::vector<std::string>& out, bool breakLongWords) const {
     const auto measure = [&](const std::string& s) {
         return Measure(s, scale, font);
     };
-    for (std::string& l : WrapLabelText(text, wrapWidth, measure))
+    for (std::string& l : WrapLabelText(text, wrapWidth, measure, breakLongWords))
         out.push_back(std::move(l));
 }
 
