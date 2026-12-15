@@ -10,6 +10,8 @@ namespace jsonui::detail {
 
 inline float label_number(const json::Value& props, const char* key, float fallback) {
     const auto* v = props.Find(key);
+    if (v && v->IsBool())
+        return v->BoolOr() ? 1.f : 0.f;
     if (!v || !v->IsNumber() || !std::isfinite(v->NumberOr()))
         return fallback;
     return static_cast<float>(std::clamp(v->NumberOr(), -1.0e6, 1.0e6));
