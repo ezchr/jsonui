@@ -22,6 +22,9 @@ EM_JS(float, measure_text, (const char* text, float scale, int font), {
                                 : UTF8ToString(text).length * 6 * scale;
 });
 
+EM_JS(int, font_available, (int font),
+      { return Module.isUiFontAvailable ? Module.isUiFontAvailable(font) : 1; });
+
 EM_JS(int, copy_pixels, (uint8_t* destination, size_t size), {
     if (!Module.copyUiPixels)
         return 0;
@@ -32,6 +35,10 @@ EM_JS(int, copy_pixels, (uint8_t* destination, size_t size), {
 
 float measure_text(const char* text, float scale, int) {
     return std::char_traits<char>::length(text) * 6 * scale;
+}
+
+int font_available(int) {
+    return 1;
 }
 
 int copy_pixels(uint8_t*, size_t) {
@@ -48,6 +55,7 @@ std::unique_ptr<preview::Presenter> presenter;
 input_router input;
 std::string response;
 std::string error;
+std::string texture_bytes;
 std::vector<uint8_t> framebuffer;
 value host_data = value::MakeObject();
 extent viewport{320, 180};
@@ -66,27 +74,17 @@ const char* answer(value result) {
 
 void install_services(screen& target) {
     services svc;
+    svc.resolveFont = [](font_kind font) {
+        return font_available(int(font)) ? font : font_kind::Bitmap;
+    };
     svc.textWidth = [](const std::string& text, float scale, font_kind font) {
         return measure_text(text.c_str(), scale, int(font));
     };
     svc.lineHeight = [](float scale, font_kind font) {
-        return (font == font_kind::Ten ? 11.f : 9.f) * scale;
+        return (font == font_kind::Ten ? 11.f : jsonui::engine::DefaultLineHeight(font)) * scale;
     };
-    svc.textureSize = [](const std::string& name, int& w, int& h) {
-        auto asset = resources ? resources->texture(name) : std::nullopt;
-        if (!asset || !asset->width || !asset->height)
-            return false;
-        w = asset->width;
-        h = asset->height;
-        return true;
-    };
-    svc.textureBaseSize = [](const std::string& name, int& w, int& h) {
-        auto asset = resources ? resources->texture(name) : std::nullopt;
-        if (!asset || !asset->metadata.baseW || !asset->metadata.baseH)
-            return false;
-        w = asset->metadata.baseW;
-        h = asset->metadata.baseH;
-        return true;
+    svc.textureAsset = [](std::string_view name, std::string_view file_system) {
+        return resources ? resources->texture(name, file_system) : std::nullopt;
     };
     svc.localize = [](const std::string& key) {
         return resources ? resources->localize(key) : key;
@@ -162,21 +160,31 @@ void activate(screen next, value data) {
 }
 
 const char* events(const std::vector<input_event>& list) {
-    active->apply_input(list);
+    const auto notifications = active->apply_input_and_collect(list);
     auto result = value::MakeArray();
-    for (const auto& event : list) {
+    const auto append = [&](const input_event& event) {
         auto v = value::MakeObject();
         v.Set("phase", value(int(event.phase)));
         v.Set("path", value(event.path));
         v.Set("action", value(event.action));
         v.Set("index", value(event.index));
         v.Set("collection", value(event.collection));
+        if (event.phase == input_phase::text_submit)
+            v.Set("text", value(event.text));
+        if (!event.source_button.empty()) {
+            v.Set("source_button", value(event.source_button));
+            v.Set("handle_select", value(event.handle_select));
+            v.Set("handle_deselect", value(event.handle_deselect));
+            v.Set("interacted", value(event.interacted));
+        }
         if (!event.property.empty()) {
             v.Set("property", value(event.property));
             v.Set("value", event.data);
         }
         result.Push(std::move(v));
-    }
+    };
+    std::ranges::for_each(list, append);
+    std::ranges::for_each(notifications, append);
     return answer(std::move(result));
 }
 }
@@ -203,6 +211,7 @@ EXPORT const char* jsonui_preview_load(const char* paths) {
             return result;
         };
         std::vector<std::filesystem::path> definition_roots, asset_roots;
+        texture_mounts texture_roots;
         if (input.IsArray()) {
             definition_roots = read_paths(input);
             asset_roots = definition_roots;
@@ -213,13 +222,20 @@ EXPORT const char* jsonui_preview_load(const char* paths) {
                 throw std::invalid_argument("Expected ui and assets directory lists");
             definition_roots = read_paths(*definitions);
             asset_roots = read_paths(*assets);
+            if (const auto* mounts = input.Find("texture_mounts")) {
+                if (!mounts->IsObject())
+                    throw std::invalid_argument("Expected texture mounts by file-system name");
+                for (const auto& [file_system, paths] : mounts->object)
+                    texture_roots.insert_or_assign(file_system, read_paths(paths));
+            }
         } else {
             throw std::invalid_argument("Expected resource directory lists");
         }
         context next;
         if (!definition_roots.empty())
             next.load_packs(std::move(definition_roots));
-        auto next_resources = std::make_unique<jsonui::assets>(std::move(asset_roots));
+        auto next_resources =
+            std::make_unique<jsonui::assets>(std::move(asset_roots), std::move(texture_roots));
         next_resources->load_language("en_US");
         ui = std::move(next);
         resources = std::move(next_resources);
@@ -340,7 +356,31 @@ EXPORT void jsonui_preview_invalidate() {
         active->invalidate();
 }
 
-EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
+EXPORT size_t jsonui_preview_read_texture(const char* resource_path, const char* file_system) {
+    texture_bytes.clear();
+    try {
+        if (!resources || !resource_path)
+            return 0;
+        const auto extension = std::filesystem::path(resource_path).extension();
+        const std::string_view path(resource_path);
+        const bool bitmap_metadata = path == "font/default8.json" || path == "font/ascii.json";
+        if (extension != ".png" && extension != ".tga" && !bitmap_metadata)
+            return 0;
+        if (auto bytes = resources->read(resource_path, file_system ? std::string_view(file_system)
+                                                                    : default_texture_file_system))
+            texture_bytes = std::move(*bytes);
+        return texture_bytes.size();
+    } catch (const std::exception& e) {
+        error = e.what();
+        return 0;
+    }
+}
+
+EXPORT const char* jsonui_preview_texture_data() {
+    return texture_bytes.empty() ? nullptr : texture_bytes.data();
+}
+
+EXPORT const char* jsonui_preview_frame(float width, float height, double dt, float gui_scale) {
     try {
         if (!active)
             return nullptr;
@@ -363,6 +403,8 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             node.Set("clip", array(c.clip));
             node.Set("alpha", value(double(c.alpha)));
             node.Set("text", value(c.text));
+            if (draw.kind == command_kind::label)
+                node.Set("font", value(static_cast<int>(c.font)));
             node.Set("properties", c.properties);
             node.Set("enabled", value(c.enabled));
             auto lines = value::MakeArray();
@@ -370,12 +412,19 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
                 lines.Push(value(line));
             node.Set("lines", std::move(lines));
             if (draw.kind == command_kind::image) {
+                node.Set("control_index", value(static_cast<double>(draw.control_index)));
                 if (const auto* ref = c.properties.Find("texture"); ref && ref->IsString()) {
+                    const auto file_system = texture_file_system(c.properties);
                     node.Set("texture", *ref);
-                    if (auto tex = resources ? resources->texture(ref->string) : std::nullopt) {
-                        node.Set("file", value(tex->path.generic_string()));
+                    if (file_system != default_texture_file_system)
+                        node.Set("texture_provider", value(std::string(file_system)));
+                    if (auto tex = resources ? resources->texture(ref->string, file_system) : std::nullopt) {
+                        if (tex->path.empty())
+                            node.Set("archive_texture", value(tex->resource_path));
+                        else
+                            node.Set("file", value(tex->path.generic_string()));
                         auto quads = value::MakeArray();
-                        for (const auto& quad : sprite_geometry(c, *tex)) {
+                        for (const auto& quad : sprite_geometry(c, *tex, gui_scale)) {
                             auto q = value::MakeObject();
                             q.Set("dst", array(quad.destination));
                             q.Set("src", array(quad.source));
@@ -392,17 +441,66 @@ EXPORT const char* jsonui_preview_frame(float width, float height, double dt) {
             missing.Push(value(name));
         result.Set("draws", std::move(commands));
         result.Set("missing", std::move(missing));
+        auto invalid = value::MakeArray();
+        for (const auto& message : active->report().invalidControls)
+            invalid.Push(value(message));
+        result.Set("invalid", std::move(invalid));
         auto unresolved = value::MakeArray();
         for (const auto& name : active->report().unresolvedVariables)
             unresolved.Push(value(name));
         result.Set("unresolved", std::move(unresolved));
         result.Set("control_count", value(int(frame.controls.size())));
         result.Set("animating", value(active->animating()));
+        result.Set("revision", value(static_cast<double>(frame.revision)));
+        result.Set("waiting_for_sprite", value(active->waiting_for_sprite_presentation()));
+        auto clip_events = value::MakeArray();
+        const auto clip_notifications = active->take_clip_notifications();
+        for (const auto& event : clip_notifications.events) {
+            auto item = value::MakeObject();
+            item.Set("name", value(event.name));
+            item.Set("path", value(event.control_path));
+            item.Set("collection", value(event.collection));
+            item.Set("index", value(event.index));
+            item.Set("clipped", value(event.clipped));
+            clip_events.Push(std::move(item));
+        }
+        result.Set("clip_events", std::move(clip_events));
+        result.Set("clip_events_dropped", value(clip_notifications.dropped));
         return answer(std::move(result));
     } catch (const std::exception& e) {
         error = e.what();
         return nullptr;
     }
+}
+
+EXPORT int jsonui_preview_sprites_rendered(unsigned revision, const char* indices) {
+    if (!active || !indices)
+        return 0;
+    try {
+        value submitted;
+        std::string message;
+        if (!value::Parse(indices, submitted, message) || !submitted.IsArray())
+            return 0;
+        std::vector<presented_sprite> sprites;
+        for (const auto& entry : submitted.array) {
+            const auto index = entry.NumberOr(-1);
+            if (index >= 0 && index < 100000 && std::floor(index) == index)
+                sprites.push_back({static_cast<std::size_t>(index)});
+        }
+        return active->notify_sprites_rendered(revision, sprites);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return 0;
+    }
+}
+
+EXPORT int jsonui_preview_input_mode(int touch) {
+    if (!active)
+        return 0;
+    const bool changed = active->set_input_mode(touch ? input_mode::touch : input_mode::keyboard_mouse);
+    if (changed)
+        active->set("#gesture_control_enabled", value(touch != 0));
+    return changed;
 }
 
 EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y) {
@@ -430,6 +528,8 @@ EXPORT const char* jsonui_preview_key(int key) {
         return events(::input.activate(scene));
     if (key == 7)
         return events(::input.backspace(scene));
+    if (key == 8)
+        return events(::input.enter(scene));
     if (key >= 0 && key <= 5)
         return events(::input.navigate(scene, static_cast<focus_direction>(key)));
     return "[]";
@@ -451,10 +551,10 @@ EXPORT int jsonui_preview_text_focus() {
     return 0;
 }
 
-EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
+EXPORT const char* jsonui_preview_scroll(float x, float y, float horizontal, float vertical) {
     if (!active)
         return nullptr;
-    return events(::input.scroll(active->layout(viewport), x, y, amount));
+    return events(::input.scroll(active->layout(viewport), x, y, horizontal, vertical));
 }
 
 EXPORT int jsonui_preview_present(unsigned w, unsigned h) {

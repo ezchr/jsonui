@@ -1,4 +1,5 @@
 #include "jsonui/detail/LabelText.hpp"
+#include "jsonui/detail/UiColor.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
 #include "jsonui/detail/layout/Dimensions.hpp"
@@ -14,9 +15,49 @@
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace jsonui::engine::layout {
 namespace {
+struct FlipBook {
+    float interval = 10.f;
+    int frames = 1;
+    bool looping = true;
+    bool reversible = false;
+    std::size_t axis = 0;
+};
+
+FlipBook ReadFlipBook(const json::Value& def) {
+    FlipBook sheet;
+    if (const auto* fps = def.Find("fps")) {
+        const auto rate = static_cast<float>(fps->IsBool() ? fps->boolean : fps->NumberOr(0));
+        if (std::isfinite(rate))
+            sheet.interval = 1.f / std::max(rate, 0.1f);
+    }
+    if (const auto* frames = def.Find("frame_count"))
+        sheet.frames = static_cast<int>(
+            std::clamp<std::int64_t>(frames->Integer().value_or(1), 0, std::numeric_limits<int>::max()));
+    if (const auto* loop = def.Find("looping"))
+        sheet.looping = loop->BoolOr(loop->Integer().value_or(1) != 0);
+    if (const auto* reversible = def.Find("reversible"))
+        sheet.reversible = reversible->BoolOr(reversible->Integer().value_or(0) != 0);
+    if (const auto* orientation = def.Find("orientation"); orientation && orientation->IsString())
+        sheet.axis = orientation->string == "vertical" || orientation->string == "none";
+    return sheet;
+}
+
+json::Value ScaleUvExtent(const json::Value& component, float ratio) {
+    if (ratio == 1.f)
+        return component;
+    const auto value = static_cast<float>(component.IsBool() ? component.boolean : component.NumberOr(0));
+    return json::Value(value * ratio);
+}
+
+double SampleSine(float index) {
+    constexpr double turn = 6.28318530717958647692;
+    return std::sin(static_cast<uint16_t>(static_cast<int>(index)) * (turn / 65536.0));
+}
+
 double Ease(std::string name, double t) {
     std::ranges::transform(name, name.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
@@ -34,10 +75,53 @@ double Ease(std::string name, double t) {
         kind = name.substr(3);
     else if (out)
         kind = name.substr(4);
-    constexpr double kPi = 3.14159265358979323846;
+    constexpr float pi = 3.14159265358979323846f;
+    constexpr float angleToIndex = 10430.378f;
+    const float x = static_cast<float>(t);
+    if (kind == "expo") {
+        if (in)
+            return std::exp2(10 * (t - 1));
+        if (out)
+            return 1 - std::exp2(-10 * t);
+        if (inOut)
+            return t < 0.5 ? std::exp2(20 * t - 10) / 2 : 1 - std::exp2(10 - 20 * t) / 2;
+        return t;
+    }
+    if (t == 0 || t == 1)
+        return t;
+    if (name == "spring") {
+        const auto wave = SampleSine(((2.5f * x * x * x + .2f) * (pi * x)) * angleToIndex);
+        return (std::pow(1 - t, 2.2) * wave + t) * (1 + 1.2 * (1 - t));
+    }
+    if (kind == "sine") {
+        const float quarter = (x * (pi / 2)) * angleToIndex;
+        if (in)
+            return 1 - SampleSine(quarter + 16384);
+        if (out)
+            return SampleSine(quarter);
+        if (inOut)
+            return (1 - SampleSine((x * pi) * angleToIndex + 16384)) / 2;
+        return t;
+    }
+    if (kind == "back" && inOut) {
+        constexpr double overshoot = 2.5949094;
+        const double half = t < .5 ? t : 1 - t;
+        const double p = 2 * half;
+        const double eased = p * p * ((1 + overshoot) * p - overshoot) / 2;
+        return t < .5 ? eased : 1 - eased;
+    }
+    if (kind == "elastic") {
+        const float phase = inOut ? 2 * x - 1 : (in ? x - 1 : x);
+        const double wave = SampleSine(((phase - .075f) * (2 * pi) / .3f) * angleToIndex);
+        if (inOut)
+            return t < .5 ? -.5 * std::exp2(10 * phase) * wave : 1 + .5 * std::exp2(-10 * phase) * wave;
+        if (in)
+            return -std::exp2(10 * phase) * wave;
+        if (out)
+            return 1 + std::exp2(-10 * phase) * wave;
+        return t;
+    }
     auto easeIn = [&](double x) -> double {
-        if (kind == "sine")
-            return 1 - std::cos(x * kPi / 2);
         if (kind == "quad")
             return x * x;
         if (kind == "cubic")
@@ -46,18 +130,11 @@ double Ease(std::string name, double t) {
             return x * x * x * x;
         if (kind == "quint")
             return x * x * x * x * x;
-        if (kind == "expo")
-            return x == 0 ? 0 : std::pow(2.0, 10 * x - 10);
         if (kind == "circ")
             return 1 - std::sqrt(1 - x * x);
         if (kind == "back") {
             const double c1 = 1.70158;
             return (c1 + 1) * x * x * x - c1 * x * x;
-        }
-        if (kind == "elastic") {
-            if (x == 0 || x == 1)
-                return x;
-            return -std::pow(2.0, 10 * x - 10) * std::sin((x * 10 - 10.75) * (2 * kPi / 3));
         }
         if (kind == "bounce") {
             const double y = 1 - x;
@@ -77,13 +154,8 @@ double Ease(std::string name, double t) {
             }
             return 1 - b;
         }
-        if (kind == "spring") {
-            return 1 - std::exp(-6 * x) * std::cos(x * 2 * kPi * 2);
-        }
         return x;
     };
-    if (kind == "spring")
-        return std::clamp(1 - std::exp(-6 * t) * std::cos(t * 4 * kPi), -0.5, 1.5);
     if (in)
         return easeIn(t);
     if (out)
@@ -142,11 +214,16 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
     AnimHost* host = services.anim;
     if (!host || (!inlineHead && (!services.animDef || ref.empty())))
         return;
+    const bool spriteOwner = n && (n->type == "image" || n->type == "image_cycler" ||
+                                   (n->type == "custom" && n->Str("renderer") == "panorama_renderer"));
 
     struct Step {
         json::Value def;
         double duration = 0;
-        std::shared_ptr<const AsepriteAnimation> sprite;
+        FlipBook flipBook;
+        bool sheet = false;
+        bool aseprite = false;
+        bool waitForSprite = false;
     };
 
     std::vector<Step> chain;
@@ -174,18 +251,21 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         if (!def.IsObject())
             break;
         Step s;
+        if (const auto* wait = def.Find("wait_until_rendered_to_play"))
+            s.waitForSprite = wait->BoolOr(false);
         const std::string type = def.Find("anim_type") ? def.Find("anim_type")->StringOr("") : "";
         if (type != "alpha" && type != "offset" && type != "size" && type != "uv" && type != "color" &&
             type != "clip" && type != "wait" && type != "flip_book" && type != "aseprite_flip_book")
             break;
-        const bool sheet = type == "flip_book" || type == "aseprite_flip_book";
+        s.aseprite = type == "aseprite_flip_book";
+        s.sheet = type == "flip_book" || s.aseprite;
         const auto* authoredDuration = def.Find("duration");
         const auto duration = authoredDuration && n ? ResolveValue(*n, *authoredDuration, vars)
                               : authoredDuration    ? *authoredDuration
                                                     : json::Value();
-        s.duration = duration.NumberOr(sheet ? 0.0 : 1.0);
+        s.duration = duration.NumberOr(s.sheet ? 0.0 : 1.0);
         if (!std::isfinite(s.duration))
-            s.duration = sheet ? 0.0 : 1.0;
+            s.duration = s.sheet ? 0.0 : 1.0;
         s.duration = std::clamp(s.duration, 0.0, 86400.0);
         if (type == "wait" && n) {
             json::Value scaler;
@@ -193,31 +273,18 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                 std::isfinite(scaler.number))
                 s.duration = std::clamp(s.duration * std::max(0.0, scaler.number), 0.0, 86400.0);
         }
-        if (!sheet)
+        if (!s.sheet)
             s.duration = std::max(0.01, s.duration);
-        if (type == "aseprite_flip_book" && n && services.textureAnimation) {
-            s.sprite = services.textureAnimation(n->Str("texture"));
-            if (s.sprite)
-                s.duration = s.sprite->duration;
-        } else if (type == "flip_book" && s.duration <= 0) {
-            const double fps = std::clamp(def.Find("fps") ? def.Find("fps")->NumberOr(1) : 1.0, 0.01, 1000.0);
-            const double frames = std::clamp(
-                def.Find("frame_count") ? def.Find("frame_count")->NumberOr(1) : 1.0, 1.0, 16384.0);
-            s.duration = frames / fps;
+        if (type == "flip_book") {
+            s.flipBook = ReadFlipBook(def);
+            s.duration = static_cast<double>(s.flipBook.frames) * s.flipBook.interval;
         }
-        if ((type == "flip_book" || type == "aseprite_flip_book") && def.Find("reversible") &&
-            Truthy(*def.Find("reversible")))
-            s.duration *= 2;
         if (const auto dot = cur.find('.'); dot != std::string::npos)
             currentNs = cur.substr(cur.starts_with('@') ? 1 : 0, dot - (cur.starts_with('@') ? 1 : 0));
         const auto* next = def.Find("next");
         cur = next && next->IsString() ? next->string : std::string();
         if (next && next->IsObject())
             inlineDef = *next;
-        const bool loop = (type == "aseprite_flip_book" || type == "flip_book") &&
-                          (!def.Find("looping") || Truthy(*def.Find("looping")));
-        if (cur.empty() && !inlineDef.IsObject() && loop && s.duration > 0)
-            loopStart = chain.size();
         s.def = std::move(def);
         chain.push_back(std::move(s));
     }
@@ -235,9 +302,10 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         rec.definitionSignature = signature;
     }
     rec.seen = host->epoch;
+    rec.needsPresentation = std::ranges::any_of(chain, &Step::waitForSprite);
     if (n)
         rec.ownerKey = n->instanceKey;
-    rec.lastTick = host->now;
+    const double previousTick = std::exchange(rec.lastTick, host->now);
     auto eventSerial = [&](const std::string& name) -> uint64_t {
         if (name.empty())
             return 0;
@@ -255,23 +323,10 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                 {name, n ? n->instanceKey : key, n ? n->collection : std::string(), n ? n->index : -1, time});
     };
     const auto& head = chain.front().def;
-    const auto& activeDef = chain[rec.step].def;
-    const std::string resetName = n ? n->Str("animation_reset_name") : std::string();
-    const std::array resetEvents{resetName, str(head, "animation_reset_name"), str(activeDef, "reset_event"),
-                                 str(head, "reset_event")};
-    uint64_t reset = 0;
-    double resetTime = host->now;
-    for (const auto& event : resetEvents) {
-        const auto serial = eventSerial(event);
-        if (serial > reset) {
-            reset = serial;
-            resetTime = host->events.at(event);
-        }
-    }
+    const auto& active = chain[rec.step];
     const bool resettable = !head.Find("resettable") || Truthy(*head.Find("resettable"));
-    const auto restart = [&](double time) {
-        rec.step = 0;
-        rec.stepElapsed = 0;
+    const auto restart = [&](double time, std::size_t step = 0) {
+        rec.step = step;
         rec.started = rec.finished = false;
         rec.written.clear();
         rec.stepFrom = {};
@@ -280,18 +335,70 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         rec.transitionEvent.clear();
         rec.activation = std::max(rec.start, time);
     };
-    if (reset > rec.resetSerial && resettable) {
+    const auto sheetState = [&](std::size_t index) -> AnimHost::Rec::SheetState& {
+        if (rec.sheets.size() <= index)
+            rec.sheets.resize(index + 1);
+        return rec.sheets[index];
+    };
+    const auto resetSheet = [&](std::size_t index, double time) {
+        auto extent = rec.written.extract("uv_size");
+        restart(time, index);
+        if (!extent.empty())
+            rec.written.insert(std::move(extent));
+        auto& state = sheetState(index);
+        if (!chain[index].aseprite) {
+            state.elapsed = 0;
+            state.frame = 0;
+        }
+        if (!spriteOwner)
+            return;
+        state.resetAt = time;
+        auto uv = json::Value::MakeArray();
+        uv.Push(json::Value(0));
+        uv.Push(json::Value(0));
+        rec.written["uv"] = std::move(uv);
+    };
+    std::size_t resetStep = 0;
+    double resetTime = host->now;
+    uint64_t reset = rec.resetSerial;
+    const auto considerReset = [&](const std::string& event, std::size_t step) {
+        if (const auto serial = eventSerial(event); serial > reset) {
+            reset = serial;
+            resetStep = step;
+            resetTime = host->events.at(event);
+        }
+    };
+    if (resettable) {
+        if (n)
+            considerReset(n->Str("animation_reset_name"), 0);
+        considerReset(str(head, "animation_reset_name"), 0);
+    }
+    const auto activeReset = str(active.def, "reset_event");
+    if (active.sheet && activeReset != str(active.def, "play_event") && (resettable || !rec.finished))
+        considerReset(activeReset, rec.step);
+    if (resettable && !active.sheet) {
+        considerReset(activeReset, 0);
+        if (!chain.front().sheet)
+            considerReset(str(head, "reset_event"), 0);
+    }
+    if (reset > rec.resetSerial) {
         rec.resetSerial = reset;
         rec.playSerial = std::max(rec.playSerial, reset);
         rec.headPlaySerial = std::max(rec.headPlaySerial, reset);
-        restart(resetTime);
+        if (chain[resetStep].sheet)
+            resetSheet(resetStep, resetTime);
+        else
+            restart(resetTime, resetStep);
     }
     const std::string headPlay = str(head, "play_event");
     const auto play = eventSerial(headPlay);
     if ((rec.started || rec.finished || rec.step != 0) && play > rec.headPlaySerial && resettable) {
-
-        rec.playSerial = rec.headPlaySerial;
-        restart(host->events.at(headPlay));
+        if (chain.front().sheet && rec.started && !rec.finished && rec.step == 0) {
+            rec.playSerial = rec.headPlaySerial = play;
+        } else {
+            rec.playSerial = rec.headPlaySerial;
+            restart(host->events.at(headPlay));
+        }
     }
     auto currentOf = [&](const std::string& type) -> json::Value {
         if (const auto it = rec.written.find(type); it != rec.written.end())
@@ -311,12 +418,85 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             z.Push(json::Value(type == "color" ? 1.0 : 0.0));
         return z;
     };
+    using TextureExtent = AnimHost::Rec::SheetState::TextureExtent;
+
+    struct SheetTexture {
+        TextureExtent extent;
+        std::shared_ptr<const AsepriteAnimation> animation;
+    };
+
+    std::optional<SheetTexture> sheetTexture;
+    const auto textureOf = [&]() -> const SheetTexture& {
+        if (sheetTexture)
+            return *sheetTexture;
+        auto& texture = sheetTexture.emplace();
+        auto& extent = texture.extent;
+        extent.texture = n->Str("texture");
+        extent.provider = texture_file_system(n->p);
+        if (services.textureAsset)
+            if (const auto asset = services.textureAsset(extent.texture, extent.provider)) {
+                extent.physical = {asset->width, asset->height};
+                extent.authored = asset->metadata.authoredUvExtent;
+                texture.animation = asset->metadata.animation;
+                const std::array fallback{asset->metadata.baseW, asset->metadata.baseH};
+                for (std::size_t axis = 0; axis < 2; ++axis)
+                    if (extent.authored[axis] == 0)
+                        extent.authored[axis] = static_cast<float>(fallback[axis]);
+                if (texture.animation)
+                    extent.authored = {float(texture.animation->sheetWidth),
+                                       float(texture.animation->sheetHeight)};
+            }
+        if (services.textureSize &&
+            !services.textureSize(extent.texture, extent.physical[0], extent.physical[1]))
+            extent.physical = {};
+        return texture;
+    };
     for (int transitions = 0; !rec.finished && transitions < 64; ++transitions) {
         const auto& step = chain[rec.step];
         const auto& def = step.def;
         const std::string type = str(def, "anim_type");
         const std::string gate = str(def, "play_event");
+        auto* state = step.sheet ? &sheetState(rec.step) : nullptr;
+        const auto* texture = state && spriteOwner ? &textureOf() : nullptr;
+        auto authored = texture ? texture->extent.authored : std::array<float, 2>{};
+        const auto animation = texture && step.aseprite
+                                   ? services.textureAnimation
+                                         ? services.textureAnimation(texture->extent.texture)
+                                         : texture->animation
+                                   : nullptr;
+        if (animation)
+            authored = {float(animation->sheetWidth), float(animation->sheetHeight)};
+        std::array<float, 2> uvScale{1.f, 1.f};
+        if (texture)
+            for (std::size_t axis = 0; axis < 2; ++axis)
+                if (authored[axis] != 0 && texture->extent.physical[axis] > 0)
+                    uvScale[axis] = float(texture->extent.physical[axis]) / authored[axis];
+        if (texture && !step.aseprite) {
+            if (uvScale[step.flipBook.axis] == 1.f) {
+                state->extent.reset();
+                state->extentPresentedAt.reset();
+            } else if (state->extent != texture->extent) {
+                state->extent = texture->extent;
+                state->extentPresentedAt.reset();
+            }
+        }
+        const auto scaleAuthoredSize = [&] {
+            if (const auto* authoredSize = n->Get("uv_size"); authoredSize && authoredSize->IsArray()) {
+                auto size = *authoredSize;
+                for (std::size_t axis = 0; axis < 2 && axis < size.array.size(); ++axis)
+                    size.array[axis] = ScaleUvExtent(size.array[axis], uvScale[axis]);
+                rec.written["uv_size"] = std::move(size);
+            }
+        };
         if (!rec.started) {
+            if (texture && !step.aseprite && (step.waitForSprite || !gate.empty()) &&
+                uvScale != std::array{1.f, 1.f} && !rec.written.contains("uv_size"))
+                scaleAuthoredSize();
+            if (step.waitForSprite) {
+                if (!rec.presentedAt)
+                    break;
+                rec.activation = std::max(rec.activation, *rec.presentedAt);
+            }
             if (!gate.empty()) {
                 const uint64_t serial = eventSerial(gate);
                 if (serial <= rec.playSerial)
@@ -346,6 +526,28 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             rec.stepDuration = step.duration;
             const auto endpoint = [&](const char* field, const json::Value& fallback) {
                 const auto* authored = def.Find(field);
+                if (type == "color") {
+                    if (!authored)
+                        return WhiteUiColor();
+                    return ReadUiColor(n ? ResolveValue(*n, *authored, vars) : *authored);
+                }
+                if (type == "offset") {
+                    const auto resolved =
+                        authored ? (n ? ResolveValue(*n, *authored, vars) : *authored) : json::Value();
+                    auto offset = json::Value::MakeArray();
+                    for (std::size_t axis = 0; axis < 2; ++axis) {
+                        json::Value component(0.0);
+                        if (resolved.IsArray() && axis < resolved.array.size()) {
+                            const auto& item = resolved.array[axis];
+                            if (item.IsBool())
+                                component = json::Value(double(item.boolean));
+                            else if (!ParseDim(item).empty())
+                                component = item;
+                        }
+                        offset.Push(std::move(component));
+                    }
+                    return offset;
+                }
                 if (!authored)
                     return fallback;
                 auto resolved = n ? ResolveValue(*n, *authored, vars) : *authored;
@@ -356,70 +558,116 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             notify(str(def, "start_event"), rec.stepStart);
         }
         const double d = rec.stepDuration;
-        const double deadline = rec.stepStart + d;
-        const bool complete = host->now >= deadline;
+        double deadline = rec.stepStart + d;
+        bool complete = !step.sheet && host->now >= deadline;
         const double elapsed = complete ? d : std::clamp(host->now - rec.stepStart, 0.0, d);
-        double sample = elapsed;
-        if ((type == "flip_book" || type == "aseprite_flip_book") && def.Find("reversible") &&
-            Truthy(*def.Find("reversible")) && d > 0)
-            sample = elapsed <= d / 2 ? elapsed : d - elapsed;
-        if (type == "aseprite_flip_book" && step.sprite) {
-            if (const auto* frame = step.sprite->Sample(sample, false)) {
+        if (state && state->resetAt && host->now <= *state->resetAt) {
+            host->animating = true;
+            break;
+        }
+        if (state)
+            state->resetAt.reset();
+        const auto consumeSheetUpdates = [&](const auto& tick) {
+            if (!host->explicitUpdates) {
+                const double since = std::max(previousTick, rec.stepStart);
+                if (host->now > since)
+                    tick(static_cast<float>(host->now - since), host->now);
+                return;
+            }
+            double since = std::max(rec.stepStart, state->lastUpdate.value_or(rec.start));
+            const auto& updates = host->pendingUpdates;
+            // Factory controls can start with an age from before the retained updates.
+            if (!state->lastUpdate && n && n->initialAnimationAge > 0) {
+                const double oldestUpdate = updates.empty() ? host->now : updates.front().begin;
+                if (oldestUpdate > since) {
+                    state->lastUpdate = oldestUpdate;
+                    if (!tick(static_cast<float>(oldestUpdate - since), oldestUpdate))
+                        return;
+                    since = oldestUpdate;
+                }
+            }
+            auto update = std::ranges::upper_bound(updates, since, {}, &AnimHost::UpdateInterval::end);
+            for (; update != updates.end(); ++update) {
+                state->lastUpdate = update->end;
+                if (!tick(static_cast<float>(update->end - std::max(since, update->begin)), update->end))
+                    break;
+            }
+        };
+        if (step.sheet && !spriteOwner) {
+            complete = true;
+            deadline = host->now;
+        } else if (step.aseprite) {
+            deadline = host->now;
+            consumeSheetUpdates([&](float dt, double) {
+                if (animation)
+                    state->elapsed += dt;
+                return true;
+            });
+            if (animation) {
+                const auto* frame = animation->SampleMilliseconds(state->elapsed * 1000.f);
                 auto uv = json::Value::MakeArray();
-                uv.Push(json::Value(frame->x));
-                uv.Push(json::Value(frame->y));
+                uv.Push(json::Value(frame ? frame->x : 0));
+                uv.Push(json::Value(frame ? frame->y : 0));
                 rec.written["uv"] = std::move(uv);
-                if (n && !n->Get("uv_size")) {
-                    auto size = json::Value::MakeArray();
-                    size.Push(json::Value(frame->w));
-                    size.Push(json::Value(frame->h));
-                    rec.written["uv_size"] = std::move(size);
+                scaleAuthoredSize();
+            }
+        } else if (state) {
+            const auto& sheet = step.flipBook;
+            const bool writeFrame = sheet.looping || state->frame + 1 < sheet.frames;
+            consumeSheetUpdates([&](float dt, double end) {
+                if (!sheet.looping && state->frame + 1 >= sheet.frames) {
+                    complete = true;
+                    deadline = end;
+                    return false;
                 }
-            }
-        } else if (type == "flip_book") {
-            const double fps = std::clamp(def.Find("fps") ? def.Find("fps")->NumberOr(1) : 1.0, 0.01, 1000.0);
-            const int frames = static_cast<int>(std::clamp(
-                def.Find("frame_count") ? def.Find("frame_count")->NumberOr(1) : 1.0, 1.0, 16384.0));
-            const int frame =
-                static_cast<int>(std::clamp(std::floor(sample * fps), 0.0, static_cast<double>(frames - 1)));
-            double ix = 0, iy = 0, sx = 0, sy = 0;
-            if (const auto* uv = def.Find("initial_uv"); uv && uv->IsArray() && uv->array.size() >= 2) {
-                ix = uv->array[0].NumberOr(0);
-                iy = uv->array[1].NumberOr(0);
-            }
-            if (const auto* fs = def.Find("frame_step"); fs && fs->IsArray() && fs->array.size() >= 2) {
-                sx = fs->array[0].NumberOr(0);
-                sy = fs->array[1].NumberOr(0);
-            } else if (const auto* fs = def.Find("frame_step"); fs && fs->IsNumber()) {
-                if (str(def, "orientation") == "vertical")
-                    sy = fs->number;
-                else
-                    sx = fs->number;
-            } else if (n) {
-                const auto* uv = n->Get("uv_size");
-                if (uv && uv->IsArray() && uv->array.size() >= 2) {
-                    if (str(def, "orientation") == "vertical")
-                        sy = uv->array[1].NumberOr(0);
-                    else
-                        sx = uv->array[0].NumberOr(0);
+                state->elapsed += dt;
+                if (state->elapsed >= sheet.interval) {
+                    state->elapsed -= sheet.interval;
+                    if (++state->frame >= sheet.frames) {
+                        state->frame = 0;
+                        if (sheet.reversible)
+                            state->descending = !state->descending;
+                    }
                 }
+                return true;
+            });
+            if (writeFrame) {
+                const int extent = std::max(0, texture->extent.physical[sheet.axis]);
+                const float stride = sheet.frames > 0 ? static_cast<float>(extent) / sheet.frames : 0.f;
+                const int frame = state->descending ? sheet.frames - state->frame - 1 : state->frame;
+                constexpr float inset = 1.f / 256;
+                auto uv = json::Value::MakeArray();
+                auto size = json::Value::MakeArray();
+                const auto authoredSize = n->Get("uv_size");
+                const auto originalSize = authoredSize ? *authoredSize : currentOf("uv_size");
+                for (std::size_t axis = 0; axis < 2; ++axis) {
+                    uv.Push(json::Value(axis == sheet.axis ? double(frame * stride + inset) : 0.0));
+                    const auto* original = originalSize.IsArray() && axis < originalSize.array.size()
+                                               ? &originalSize.array[axis]
+                                               : nullptr;
+                    if (axis == sheet.axis) {
+                        const bool applyPresentationScale =
+                            state->extent &&
+                            (!state->extentPresentedAt || host->now <= *state->extentPresentedAt);
+                        const float span = stride - 2 * inset;
+                        size.Push(json::Value(applyPresentationScale ? span * uvScale[axis] : span));
+                    } else
+                        size.Push(original ? ScaleUvExtent(*original, authoredSize ? uvScale[axis] : 1.f)
+                                           : json::Value(0));
+                }
+                rec.written["uv"] = std::move(uv);
+                rec.written["uv_size"] = std::move(size);
             }
-            auto uv = json::Value::MakeArray();
-            uv.Push(json::Value(ix + sx * frame));
-            uv.Push(json::Value(iy + sy * frame));
-            rec.written["uv"] = std::move(uv);
         } else if (type == "alpha" || type == "offset" || type == "size" || type == "uv" || type == "color" ||
                    type == "clip") {
-            auto value = elapsed >= d ? rec.stepTo
-                                      : LerpJson(rec.stepFrom, rec.stepTo,
-                                                 Ease(str(def, "easing"), d > 0 ? elapsed / d : 1));
+            const auto weight = Ease(str(def, "easing"), complete ? 1 : elapsed / d);
+            auto value = complete && weight == 1 ? rec.stepTo : LerpJson(rec.stepFrom, rec.stepTo, weight);
             if (type == "alpha" && value.IsNumber() && def.Find("scale_from_starting_alpha") &&
                 Truthy(*def.Find("scale_from_starting_alpha")))
                 value.number *= n ? n->Num("alpha", 1) : 1;
             rec.written[type] = std::move(value);
         }
         if (!complete) {
-            rec.stepElapsed = elapsed;
             host->animating = true;
 
             if (n && (loopStart == SIZE_MAX || rec.step < loopStart)) {
@@ -459,11 +707,10 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
         if (rec.step + 1 < chain.size())
             ++rec.step;
         else if (loopStart != SIZE_MAX) {
-            if (loopStart == rec.step && d > 0 && str(def, "start_event").empty() &&
+            if (!step.sheet && loopStart == rec.step && d > 0 && str(def, "start_event").empty() &&
                 str(def, "end_event").empty()) {
 
                 const auto remainder = std::fmod(std::max(0.0, host->now - deadline), d);
-                rec.stepElapsed = 0;
                 rec.activation = rec.stepStart = host->now - remainder;
                 continue;
             }
@@ -474,12 +721,11 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                 rec.written.clear();
             break;
         }
-        rec.stepElapsed = 0;
         rec.started = false;
         const auto* noFastForward = chain[rec.step].def.Find("disable_anim_fast_forward");
         rec.activation =
             ((n && n->Bool("disable_anim_fast_forward", false)) || (noFastForward && Truthy(*noFastForward)))
-                ? host->now
+                ? (step.sheet ? deadline : host->now)
                 : deadline;
         if (transitions == 63) {
 

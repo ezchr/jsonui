@@ -74,6 +74,15 @@ int main() {
     Data data;
     UiServices svc;
     {
+        auto page = Make("caption_page", "screen", R"({"size":[200,100]})");
+        page->children.push_back(
+            Make("caption", "label", R"({"text":"First\nSecond","font_size":"small","line_padding":2})"));
+        const auto frame = EvaluateTree(*page, data, svc, 200, 100);
+        const auto& caption = *frame->kids.at(0);
+        CHECK(caption.lines == std::vector<std::string>({"First", "Second"}));
+        CHECK(eq(caption.h, 12));
+    }
+    {
         UiServices fontServices;
         fontServices.textWidth = [](const std::string& text, float scale, FontKind font) {
             return static_cast<float>(text.size()) * (5 + static_cast<int>(font)) * scale;
@@ -174,8 +183,52 @@ int main() {
     priority->children.push_back(Make("second", "panel", R"({"size":[20,30],"priority":2})"));
     remaining->children.push_back(std::move(priority));
     auto rem = EvaluateTree(*remaining, data, svc, 320, 180);
-    CHECK(eq(rem->kids[0]->kids[1]->h, 20) && eq(rem->kids[0]->kids[2]->h, 60));
+    CHECK(eq(rem->kids[0]->kids[1]->h, 0) && eq(rem->kids[0]->kids[2]->h, 0));
     CHECK(rem->kids[1]->kids[0]->visible && !rem->kids[1]->kids[1]->visible);
+    remaining->children[0]->children.pop_back();
+    rem = EvaluateTree(*remaining, data, svc, 320, 180);
+    CHECK(eq(rem->kids[0]->kids[1]->h, 20));
+    auto shell = Make("shell", "screen", "{}");
+    auto group = Make("group", "panel", R"({"size":[170,70]})");
+    group->children.push_back(Make("natural", "panel", R"({"size":["default",12],"max_size":[60,0]})"));
+    group->children.push_back(Make("sibling", "panel", R"({"size":["27%sm + 4px",15]})"));
+    group->children.push_back(Make("bound", "panel", R"({"size":["100%sm",3],"min_size":[0,"100%sm"]})"));
+    group->children.push_back(Make("hidden", "panel", R"({"size":[35,19],"visible":false})"));
+    shell->children.push_back(std::move(group));
+    auto separate = Make("separate", "panel", R"({"size":[80,70]})");
+    separate->children.push_back(Make("natural", "panel", R"({"size":[30,12]})"));
+    separate->children.push_back(Make("depends_on_itself", "panel", R"({"size":["6px + 100%sm",8]})"));
+    shell->children.push_back(std::move(separate));
+    auto child_maximum = Make("content", "panel", R"({"size":["35%cm + 3px",20]})");
+    child_maximum->children.push_back(Make("small", "panel", R"({"size":[12,6]})"));
+    child_maximum->children.push_back(Make("large", "panel", R"({"size":[31,8]})"));
+    shell->children.push_back(std::move(child_maximum));
+    auto solved = EvaluateTree(*shell, data, svc, 320, 180);
+    CHECK(eq(solved->kids[0]->kids[1]->w, 64));
+    CHECK(eq(solved->kids[0]->kids[2]->w, 60));
+    CHECK(eq(solved->kids[0]->kids[2]->h, 0));
+    CHECK(eq(solved->kids[1]->kids[1]->w, 0));
+    CHECK(eq(solved->kids[2]->w, 34));
+    auto inherited = Make("inheritance", "screen", "{}");
+    inherited->children.push_back(Make("wider", "panel", R"({
+        "size":[8,"150%x"],"inherit_max_sibling_width":true
+    })"));
+    inherited->children.push_back(Make("taller", "panel", R"({
+        "size":[6,7],"inherit_max_sibling_height":true
+    })"));
+    inherited->children.push_back(Make("hidden", "panel", R"({
+        "size":[40,10],"visible":false
+    })"));
+    for (bool reverse : {false, true}) {
+        if (reverse)
+            std::swap(inherited->children[0], inherited->children[1]);
+        const auto result = EvaluateTree(*inherited, data, svc, 320, 180);
+        const auto& wider = *result->kids[reverse ? 1 : 0];
+        const auto& taller = *result->kids[reverse ? 0 : 1];
+        CHECK(eq(wider.w, 40) && eq(wider.h, 60));
+        CHECK(eq(taller.w, 6) && eq(taller.h, 12));
+        CHECK(!result->kids[2]->visible);
+    }
     auto ignored = Make("ignored", "panel", "{}");
     json::Value ignoredBinding;
     std::string ignoredError;
@@ -245,6 +298,9 @@ int main() {
         UiServices runtime = svc;
         runtime.factoryTemplate = [&](DeferredFactory& f) {
             return CompileFactory(lib, f, report);
+        };
+        runtime.specializedFactoryTemplate = [&](DeferredFactory& f, const Vars& vars) {
+            return SpecializeFactory(lib, f, vars, report);
         };
         for (const auto& [payload, expected] : std::vector<std::pair<std::string, std::string>>{
                  {"Searching for SkyWars show_top", "queue"},
@@ -319,7 +375,7 @@ int main() {
     json::Value sheet;
     std::string error;
     CHECK(json::Value::Parse(
-        R"({"frames":[{"frame":{"x":0,"y":32,"w":16,"h":16},"duration":300},{"frame":{"x":16,"y":32,"w":16,"h":16},"duration":70},{"frame":{"x":32,"y":32,"w":16,"h":16},"duration":130}]})",
+        R"({"meta":{"image":"atlas.png","size":{"w":64,"h":64}},"frames":[{"frame":{"x":0,"y":32,"w":16,"h":16},"duration":300},{"frame":{"x":16,"y":32,"w":16,"h":16},"duration":70},{"frame":{"x":32,"y":32,"w":16,"h":16},"duration":130}]})",
         sheet, error));
     auto meta = ParseTextureSidecar(sheet);
     CHECK(meta.animation && meta.animation->frames.size() == 3);
@@ -344,6 +400,11 @@ int main() {
     auto frame1 = EvaluateTree(*animImage, data, svc, 320, 180);
     CHECK(frame1->Get("uv")->array[0].NumberOr(0) == 16 && host.animating);
     host = AnimHost{};
+    svc.textureSize = [](const std::string&, int& width, int& height) {
+        width = 64;
+        height = 16;
+        return true;
+    };
     svc.animDef = [](const std::string&, const std::string&) {
         json::Value v;
         std::string e;
@@ -353,12 +414,19 @@ int main() {
         return v;
     };
     frame0 = EvaluateTree(*animImage, data, svc, 320, 180);
+    CHECK(eq(frame0->Get("uv")->array[0].NumberOr(0), 1.f / 256));
     host.now = .21;
     frame1 = EvaluateTree(*animImage, data, svc, 320, 180);
-    CHECK(frame1->Get("uv")->array[0].NumberOr(0) == 32 && host.animating);
+    CHECK(eq(frame1->Get("uv")->array[0].NumberOr(0), 16.f + 1.f / 256) && host.animating);
     host.now = 1;
     frame1 = EvaluateTree(*animImage, data, svc, 320, 180);
-    CHECK(frame1->Get("uv")->array[0].NumberOr(0) == 48);
+    CHECK(eq(frame1->Get("uv")->array[0].NumberOr(0), 32.f + 1.f / 256));
+    host.now = 1.01;
+    frame1 = EvaluateTree(*animImage, data, svc, 320, 180);
+    CHECK(eq(frame1->Get("uv")->array[0].NumberOr(0), 48.f + 1.f / 256));
+    host.now = 1.02;
+    frame1 = EvaluateTree(*animImage, data, svc, 320, 180);
+    CHECK(eq(frame1->Get("uv")->array[0].NumberOr(0), 48.f + 1.f / 256) && !host.animating);
 
     auto forward = Make("forward", "screen", "{}");
     auto consumer = Make("consumer", "panel", "{}");

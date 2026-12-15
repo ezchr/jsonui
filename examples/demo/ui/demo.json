@@ -38,6 +38,7 @@
                         {
                             "accept": {
                                 "type": "button",
+                                "focus_enabled": true,
                                 "size": [
                                     120,
                                     20
@@ -222,6 +223,7 @@
                         {
                             "edit": {
                                 "type": "edit_box",
+                                "focus_enabled": true,
                                 "size": [
                                     120,
                                     16

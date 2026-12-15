@@ -101,6 +101,51 @@ void toggle_artwork(LNode& node, bool hover) {
     }
 }
 
+LNode* named_descendant(LNode& node, std::string_view target) {
+    if (target.empty())
+        return nullptr;
+    for (auto& child : node.kids) {
+        if (child->id == target)
+            return child.get();
+        if (auto* found = named_descendant(*child, target))
+            return found;
+    }
+    return nullptr;
+}
+
+void edit_text_artwork(LNode& node) {
+    const auto textName = node.Str("text_control", "display_text");
+    if (auto* label = named_descendant(node, textName); label && label->type == "label") {
+        label->editableText = true;
+        label->splitLongWords = node.Bool("constrain_to_rect", false);
+        if (const auto* field = node.bag.Find("#property_field"); field && field->IsString()) {
+            node.text = field->string;
+            label->text = field->string;
+            label->bag.Set("#text", *field);
+        } else {
+            node.text = label->text;
+        }
+    }
+    if (auto* placeholder = named_descendant(node, node.Str("place_holder_control"))) {
+        const bool show = node.text.empty() && !state(node, "#text_edit_selected");
+        placeholder->visible = show;
+        placeholder->bag.Set("#visible", json::Value(show));
+        if (placeholder->type == "label" && state(node, "#hovered")) {
+            const auto* color = node.Get("place_holder_text_hover_color");
+            auto resolved = json::Value::MakeArray();
+            if (color && color->IsArray() && (color->array.size() == 3 || color->array.size() == 4) &&
+                std::ranges::all_of(color->array, &json::Value::IsNumber)) {
+                resolved = *color;
+                if (resolved.array.size() == 3)
+                    resolved.Push(json::Value(1.0));
+            } else {
+                resolved.array.assign(4, json::Value(1.0));
+            }
+            placeholder->p.Set("color", resolved);
+            placeholder->bag.Set("#color", std::move(resolved));
+        }
+    }
+}
 }
 
 bool IsWidgetArtwork(const LNode& parent, std::string_view child) {
@@ -151,22 +196,8 @@ void ApplyWidgetVisuals(LNode& node) {
         button_artwork(node, hover, pressed);
     }
 
-    if (node.type == "edit_box") {
-        const auto target = node.Str("text_control", "display_text");
-        const auto visit = [&](const auto& self, LNode& parent) -> void {
-            for (auto& child : parent.kids) {
-                if (child->id == target && child->type == "label") {
-                    if (const auto* field = node.bag.Find("#property_field"); field && field->IsString()) {
-                        child->text = field->string;
-                        child->bag.Set("#text", *field);
-                    }
-                } else {
-                    self(self, *child);
-                }
-            }
-        };
-        visit(visit, node);
-    }
+    if (node.type == "edit_box")
+        edit_text_artwork(node);
     if (node.type == "dropdown") {
         const auto content = node.Str("dropdown_content_control", node.Str("dropdown_content"));
         const bool expanded = state(node, "#toggle_state", node.Bool("toggle_default_state", false));

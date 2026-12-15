@@ -36,16 +36,23 @@ void Evaluator::FitSliders(LNode& node) {
             node.sliderThumb = {box->ax, box->ay, box->w, box->h};
         }
 
-        const auto progress = node.Str("progress_control", "slider_progress");
-        const auto hoverProgress = node.Str("progress_hover_control", "slider_progress_hover");
-        for (auto& child : node.kids) {
-            if (child->id != progress && child->id != hoverProgress)
-                continue;
-            const float dimension = vertical ? child->h : child->w;
-            const float start = vertical ? child->ay : child->ax;
-            const float shown = std::clamp(center - start, 0.f, dimension);
-            child->progressClip = shown;
-            child->progressVertical = vertical;
+        auto progress = node.Str("progress_control");
+        auto hoverProgress = node.Str("progress_hover_control");
+        std::vector<LNode*> pending{&node};
+        for (std::size_t i = 0; i < pending.size() && (!progress.empty() || !hoverProgress.empty()); ++i) {
+            auto* control = pending[i];
+            const bool matchesProgress = !progress.empty() && control->id == progress;
+            const bool matchesHover = !hoverProgress.empty() && control->id == hoverProgress;
+            if (matchesProgress || matchesHover) {
+                if (control->IsImage())
+                    control->sliderProgressRatio = 1.f - fraction;
+                if (matchesProgress)
+                    progress.clear();
+                if (matchesHover)
+                    hoverProgress.clear();
+            }
+            for (auto& child : control->kids)
+                pending.push_back(child.get());
         }
     }
     for (auto& child : node.kids)

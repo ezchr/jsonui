@@ -1,7 +1,11 @@
 #pragma once
+#include <concepts>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -18,13 +22,27 @@ class Value {
     explicit Value(double v) : type(Type::Number), number(v) {
     }
 
-    explicit Value(int v) : type(Type::Number), number(v) {
+    template <std::integral T>
+        requires(!std::same_as<T, bool>)
+    explicit Value(T v) : Value(static_cast<double>(v)) {
+        if constexpr (std::is_signed_v<T>)
+            integer_ = static_cast<std::int64_t>(v);
+        else if (static_cast<std::uintmax_t>(v) <= std::numeric_limits<std::int64_t>::max())
+            integer_ = static_cast<std::int64_t>(v);
+        else
+            unsignedInteger_ = static_cast<std::uint64_t>(v);
     }
 
     explicit Value(std::string v) : type(Type::String), string(std::move(v)) {
     }
 
     explicit Value(const char* v) : type(Type::String), string(v) {
+    }
+
+    static Value MakeLiteralString(std::string text) {
+        Value value(std::move(text));
+        value.literalString_ = true;
+        return value;
     }
 
     static Value MakeArray() {
@@ -41,6 +59,11 @@ class Value {
 
     Type type = Type::Null;
     bool boolean = false;
+
+  private:
+    bool literalString_ = false;
+
+  public:
     double number = 0;
     std::string string;
     std::vector<Value> array;
@@ -58,8 +81,24 @@ class Value {
         return type == Type::Number;
     }
 
+    std::optional<std::int64_t> Integer() const {
+        if (IsNumber() && integer_ && static_cast<double>(*integer_) == number)
+            return integer_;
+        return std::nullopt;
+    }
+
+    std::optional<std::uint64_t> UnsignedInteger() const {
+        if (IsNumber() && unsignedInteger_ && static_cast<double>(unsignedInteger_) == number)
+            return unsignedInteger_;
+        return std::nullopt;
+    }
+
     bool IsString() const {
         return type == Type::String;
+    }
+
+    bool IsLiteralString() const {
+        return IsString() && literalString_;
     }
 
     bool IsArray() const {
@@ -98,5 +137,9 @@ class Value {
 
     static bool Parse(std::string_view text, Value& out, std::string& error);
     std::string Dump(int indent = -1) const;
+
+  private:
+    std::optional<std::int64_t> integer_;
+    std::uint64_t unsignedInteger_ = 0;
 };
 }

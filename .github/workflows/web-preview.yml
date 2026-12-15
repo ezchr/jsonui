@@ -33,6 +33,11 @@ jobs:
             -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF -DJSONUI_BUILD_TOOLS=OFF \
             -DJSONUI_CONDUIT_SOURCE_DIR="$GITHUB_WORKSPACE/dependencies/conduit"
           cmake --build build-web --parallel 2
+      - name: Verify incremental preview asset staging
+        run: |
+          cmake -E rm -f build-web/site/preview.js
+          cmake --build build-web --target jsonui-preview --parallel 2
+          cmake -E compare_files tools/preview/web/preview.js build-web/site/preview.js
       - name: Index public Bedrock assets
         run: |
           git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Mojang/bedrock-samples samples-index
@@ -43,6 +48,8 @@ jobs:
           node --input-type=module --check < build-web/site/preview.js
           node --input-type=module --check < build-web/site/editor.js
           node --input-type=module --check < build-web/site/zip.js
+          node tests/preview_sprite_test.mjs
+          node tests/preview_archive_test.mjs
           cp LICENSE build-web/site/LICENSE-jsonui.txt
           cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
           if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi

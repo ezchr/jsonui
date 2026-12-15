@@ -32,8 +32,11 @@ target_link_options(jsonui-preview PRIVATE
     -fexceptions -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1
     -sFORCE_FILESYSTEM=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
     -sINITIAL_MEMORY=67108864 -sMAXIMUM_MEMORY=1073741824
-    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
+    "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','HEAPU8']" "-sEXPORTED_FUNCTIONS=['_main','_malloc','_free']"
     "--preload-file" "${CMAKE_CURRENT_SOURCE_DIR}/examples/demo@/demo")
 set_target_properties(jsonui-preview PROPERTIES SUFFIX ".js" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/site")
-add_custom_command(TARGET jsonui-preview POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/web" "${CMAKE_BINARY_DIR}/site")
+add_custom_target(jsonui-preview-web
+    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/preview/web" "${CMAKE_BINARY_DIR}/site"
+    VERBATIM)
+add_dependencies(jsonui-preview jsonui-preview-web)

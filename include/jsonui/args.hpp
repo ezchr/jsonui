@@ -10,6 +10,9 @@
 namespace jsonui {
 using value = json::Value;
 
+enum class ui_profile { classic, pocket };
+enum class input_mode { none, keyboard_mouse, touch, gamepad, gamepad_and_mouse, motion_controller };
+
 template <std::size_t N> struct fixed_string {
     char text[N]{};
 
@@ -29,7 +32,7 @@ template <class T> value to_value(T&& input) {
     using U = std::remove_cvref_t<T>;
     if constexpr (std::same_as<U, value>)
         return std::forward<T>(input);
-    else if constexpr (std::same_as<U, bool>)
+    else if constexpr (std::integral<U>)
         return value(input);
     else if constexpr (std::is_arithmetic_v<U>)
         return value(static_cast<double>(input));

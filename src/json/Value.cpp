@@ -2,6 +2,7 @@
 #include "jsonui/detail/JsonText.hpp"
 
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -273,7 +274,16 @@ struct Parser {
         const double v = std::strtod(number.c_str(), &end);
         if (end != number.c_str() + number.size() || !std::isfinite(v))
             return Fail("bad number");
-        out = Value(v);
+        std::int64_t integer;
+        const auto whole = std::from_chars(number.data(), end, integer);
+        if (whole.ec == std::errc{} && whole.ptr == end) {
+            out = Value(integer);
+        } else {
+            std::uint64_t unsignedInteger;
+            const auto unsignedWhole = std::from_chars(number.data(), end, unsignedInteger);
+            out = unsignedWhole.ec == std::errc{} && unsignedWhole.ptr == end ? Value(unsignedInteger)
+                                                                              : Value(v);
+        }
         return true;
     }
 };
@@ -300,6 +310,14 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
         out += j.boolean ? "true" : "false";
         break;
     case Value::Type::Number: {
+        if (const auto integer = j.Integer()) {
+            out += std::to_string(*integer);
+            break;
+        }
+        if (const auto integer = j.UnsignedInteger()) {
+            out += std::to_string(*integer);
+            break;
+        }
         char buffer[64];
         if (!std::isfinite(j.number)) {
             out += "null";

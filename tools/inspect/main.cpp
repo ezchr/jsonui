@@ -55,9 +55,11 @@ int main(int argc, char** argv) {
         std::cout << result.Dump(2) << '\n';
         for (auto& n : screen.report().missingControls)
             std::cerr << "Missing control: " << n << '\n';
+        for (auto& n : screen.report().invalidControls)
+            std::cerr << n << '\n';
         for (auto& n : screen.report().unresolvedVariables)
             std::cerr << "Unresolved variable: " << n << '\n';
-        return screen.report().missingControls.empty() ? 0 : 1;
+        return screen.report().missingControls.empty() && screen.report().invalidControls.empty() ? 0 : 1;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
