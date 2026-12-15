@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 
 namespace fs = std::filesystem;
 
@@ -59,100 +60,125 @@ std::string ElementName(const json::Value& element) {
     return {};
 }
 
-void ApplyModification(json::Value& def, const json::Value& mod) {
+struct ArrayEntry {
+    std::optional<std::size_t> original;
+    const json::Value* payload = nullptr;
+};
+
+struct ArrayEdit {
+    std::string name;
+    std::vector<ArrayEntry> entries;
+};
+
+void ApplyModification(const json::Value& def, const json::Value& mod, std::vector<ArrayEdit>& edits) {
     const auto* arrayName = mod.Find("array_name");
+    const auto* controlName = mod.Find("control_name");
+    const bool namedControl = controlName && controlName->IsString();
     const auto* operation = mod.Find("operation");
     if (!operation || !operation->IsString())
         return;
-    const std::string name = arrayName ? arrayName->StringOr("controls") : "controls";
-    const std::string& op = operation->StringOrEmpty();
-    auto* array = def.Find(name);
-    if (!array || !array->IsArray()) {
-        if (op != "insert_back" && op != "insert_front")
+    auto name = arrayName ? arrayName->StringOr("") : std::string();
+    if (name.empty()) {
+        if (!namedControl)
             return;
-        def.Set(name, json::Value::MakeArray());
-        array = def.Find(name);
+        name = "controls";
     }
-    auto& elements = array->As<json::Value::Array>();
+    const std::string& op = operation->StringOrEmpty();
+    const auto* payload = mod.Find("value");
+    const bool insert =
+        op == "insert_back" || op == "insert_front" || op == "insert_before" || op == "insert_after";
+    if ((insert || op == "replace") && (!payload || payload->IsNull()))
+        return;
+    const auto* array = def.Find(name);
+    if ((!array || !array->IsArray()) && op != "insert_back" && op != "insert_front")
+        return;
+    auto edit = std::ranges::find(edits, name, &ArrayEdit::name);
+    if (edit == edits.end()) {
+        ArrayEdit initial{name, {}};
+        if (array && array->IsArray()) {
+            initial.entries.reserve(array->ArrayOrEmpty().size());
+            for (std::size_t index = 0; index < array->ArrayOrEmpty().size(); ++index)
+                initial.entries.push_back({index, nullptr});
+        }
+        edits.push_back(std::move(initial));
+        edit = std::prev(edits.end());
+    }
+    auto& elements = edit->entries;
     const auto match = [&](const json::Value& element, const json::Value& selector) {
         if (selector.IsString())
             return ElementName(element) == SplitName(selector.StringOrEmpty());
-        if (!selector.IsObject() || selector.ObjectOrEmpty().empty())
-            return false;
-        for (const auto& [k, v] : selector.ObjectOrEmpty()) {
-            if (k == "control_name" && name == "controls") {
-                if (!v.IsString() || ElementName(element) != SplitName(v.StringOrEmpty()))
-                    return false;
-            } else {
-                const auto* actual = element.Find(k);
-                if (!actual || !actual->Equivalent(v))
-                    return false;
-            }
-        }
-        return true;
+        if (selector.IsArray())
+            return std::ranges::any_of(selector.ArrayOrEmpty(), [&](const auto& value) {
+                return element.Equivalent(value);
+            });
+        return selector.IsObject() && std::ranges::any_of(selector.ObjectOrEmpty(), [&](const auto& member) {
+                   const auto& [key, value] = member;
+                   if (key == "control_name" && name == "controls")
+                       return value.IsString() && ElementName(element) == SplitName(value.StringOrEmpty());
+                   const auto* actual = element.Find(key);
+                   return actual && actual->Equivalent(value);
+               });
     };
     const auto find = [&](const json::Value& selector) -> size_t {
-        for (size_t i = 0; i < elements.size(); ++i)
-            if (match(elements[i], selector))
-                return i;
-        return elements.size();
+        // Select against the source array even after earlier edits change the output positions.
+        if (!array || !array->IsArray())
+            return elements.size();
+        const auto first = std::ranges::find_if(array->ArrayOrEmpty(), [&](const auto& value) {
+            return match(value, selector);
+        });
+        if (first == array->ArrayOrEmpty().end())
+            return elements.size();
+        const auto index = static_cast<std::size_t>(first - array->ArrayOrEmpty().begin());
+        const auto entry = std::ranges::find(elements, std::optional(index), &ArrayEntry::original);
+        return static_cast<std::size_t>(entry - elements.begin());
     };
-    json::Value where, target;
-    if (const auto* w = mod.Find("where"))
-        where = *w;
-    else if (const auto* w = mod.Find("control_name"))
+    json::Value where;
+    if (namedControl)
+        where = *controlName;
+    else if (const auto* w = mod.Find("where"))
         where = *w;
     else if (const auto* w = mod.Find("binding_name")) {
         where = json::Value::MakeObject();
         where.Set("binding_name", *w);
     } else if (const auto* w = mod.Find("name"))
         where = *w;
-    if (const auto* t = mod.Find("target"))
-        target = *t;
-    const auto* payload = mod.Find("value");
-    std::vector<json::Value> values;
-    if (payload) {
-        if (payload->IsArray())
-            values = payload->ArrayOrEmpty();
-        else
-            values.push_back(*payload);
-    }
     if (op == "insert_front" || op == "insert_back") {
         auto at = op == "insert_front" ? elements.begin() : elements.end();
-        elements.insert(at, values.begin(), values.end());
+        elements.insert(at, {std::nullopt, payload});
         return;
     }
-    auto anchor = find(where);
+    const auto selected = find(where);
     if (op == "move_front" || op == "move_back" || op == "move_before" || op == "move_after" ||
         op == "swap") {
-
-        size_t moving = find(target);
-        if (moving == elements.size() && !values.empty()) {
-            const auto& v = values.front();
+        const bool atEnd = op == "move_back";
+        const bool atFront = op == "move_front";
+        size_t moving = selected;
+        if (moving == elements.size() && where.IsNull() && (atFront || atEnd) && payload &&
+            (!payload->IsArray() || !payload->ArrayOrEmpty().empty())) {
+            const auto& v = payload->IsArray() ? payload->ArrayOrEmpty().front() : *payload;
             if (name == "controls" && v.IsObject() && !v.ObjectOrEmpty().empty())
                 moving = find(json::Value(ElementName(v)));
             else
                 moving = find(v);
         }
-        if (moving == elements.size()) {
-            moving = anchor;
-            if (const auto* t = mod.Find("target_control_name"))
-                anchor = find(*t);
-        }
         if (moving == elements.size())
             return;
-        if (op == "swap") {
-            if (anchor < elements.size())
-                std::swap(elements[moving], elements[anchor]);
-            return;
-        }
-        if (op == "move_front")
-            anchor = 0;
-        else if (op == "move_back")
-            anchor = elements.size();
-        else {
+        auto anchor = atFront ? 0 : elements.size();
+        if (!atFront && !atEnd) {
+            const auto* target = mod.Find("target_control");
+            if (!target || !target->IsString())
+                target = mod.Find("target");
+            if (!target)
+                target = mod.Find("target_control_name");
+            if (!target)
+                return;
+            anchor = find(*target);
             if (anchor == elements.size() || anchor == moving)
                 return;
+            if (op == "swap") {
+                std::swap(elements[moving], elements[anchor]);
+                return;
+            }
             if (op == "move_after")
                 ++anchor;
         }
@@ -163,21 +189,90 @@ void ApplyModification(json::Value& def, const json::Value& mod) {
         elements.insert(elements.begin() + static_cast<std::ptrdiff_t>(anchor), std::move(entry));
         return;
     }
+    auto anchor = selected;
     if (anchor == elements.size())
         return;
     if (op == "remove") {
         elements.erase(elements.begin() + static_cast<std::ptrdiff_t>(anchor));
         return;
     }
-    if (op == "replace")
-        elements.erase(elements.begin() + static_cast<std::ptrdiff_t>(anchor));
-    else if (op == "insert_after")
+    if (op == "replace") {
+        elements[anchor] = {std::nullopt, payload};
+        return;
+    }
+    if (op == "insert_after")
         ++anchor;
     else if (op != "insert_before")
         return;
-    elements.insert(elements.begin() + static_cast<std::ptrdiff_t>(anchor), values.begin(), values.end());
+    elements.insert(elements.begin() + static_cast<std::ptrdiff_t>(anchor), {std::nullopt, payload});
 }
 
+void ApplyModifications(json::Value& def, const json::Value& mods) {
+    std::vector<ArrayEdit> edits;
+    for (const auto& mod : mods.ArrayOrEmpty())
+        ApplyModification(def, mod, edits);
+    for (const auto& [name, elements] : edits) {
+        const auto* original = def.Find(name);
+        auto result = json::Value::MakeArray();
+        for (const auto& entry : elements) {
+            if (entry.original) {
+                result.Push(original->ArrayOrEmpty()[*entry.original]);
+            } else if (entry.payload->IsArray()) {
+                const auto& values = entry.payload->ArrayOrEmpty();
+                auto& array = result.As<json::Value::Array>();
+                array.insert(array.end(), values.begin(), values.end());
+            } else {
+                result.Push(*entry.payload);
+            }
+        }
+        def.Set(name, std::move(result));
+    }
+}
+
+void MergeUiObject(json::Value& target, const json::Value& overlay, std::size_t packPriority) {
+    const bool hasUv = overlay.Find("uv") || overlay.Find("uv_size");
+    for (const auto& [key, value] : overlay.ObjectOrEmpty()) {
+        if (key == "modifications" || value.IsNull())
+            continue;
+        if (key == "texture" && hasUv) {
+            // Keep the pack's texture candidate until the control has resolved its UV properties.
+            target.Set(std::string(reference::packedTexturePrefix) + std::to_string(packPriority), value);
+            continue;
+        }
+        auto* current = target.Find(key);
+        if (current && current->IsObject() && value.IsObject())
+            MergeUiObject(*current, value, packPriority);
+        else
+            target.Set(key, value);
+    }
+}
+
+json::Value* FindNestedControl(json::Value& control, std::string_view path) {
+    auto* current = &control;
+    for (;;) {
+        const auto slash = path.find('/');
+        const auto name = path.substr(0, slash);
+        auto* children = current->Find("controls");
+        if (!children || !children->IsArray())
+            return nullptr;
+
+        current = nullptr;
+        for (auto& child : children->As<json::Value::Array>()) {
+            if (!child.IsObject() || child.ObjectOrEmpty().empty())
+                continue;
+            auto first =
+                std::ranges::min_element(child.As<json::Value::Object>(), {}, &json::Value::Object::value_type::first);
+            const std::string_view key = first->first;
+            if (key.substr(0, key.find('@')) == name) {
+                current = &first->second;
+                break;
+            }
+        }
+        if (!current || slash == std::string_view::npos)
+            return current;
+        path.remove_prefix(slash + 1);
+    }
+}
 }
 
 uint64_t UiLibrary::Stamp(const std::string& path) {
@@ -405,25 +500,43 @@ bool UiLibrary::Scan() {
                 problems.push_back(name + ": invalid UI document " + error);
                 continue;
             }
+            const auto* declared = doc.Find("namespace");
             std::string ns;
-            if (const auto* n = doc.Find("namespace"); n && n->IsString())
-                ns = n->StringOrEmpty();
-            if (ns.empty()) {
-                auto inherited = fileNamespaces.find(rel);
-                if (inherited == fileNamespaces.end())
-                    inherited = fileNamespaces.find(*actual);
-                if (inherited == fileNamespaces.end())
-                    continue;
-                ns = inherited->second;
+            if (declared && declared->IsString())
+                ns = declared->StringOrEmpty();
+            if (packRoots) {
+                if (!declared || declared->IsNull())
+                    ns = "_root";
+                else if (declared->IsBool())
+                    ns = declared->BoolOr() ? "true" : "false";
+                auto [resource, first] = fileNamespaces.try_emplace(rel, ns);
+                if (!first && declared && declared->IsObject())
+                    resource->second.clear();
+            } else {
+                if (ns.empty()) {
+                    auto inherited = fileNamespaces.find(rel);
+                    if (inherited == fileNamespaces.end())
+                        inherited = fileNamespaces.find(*actual);
+                    if (inherited == fileNamespaces.end())
+                        continue;
+                    ns = inherited->second;
+                }
+                fileNamespaces[rel] = ns;
+                fileNamespaces[*actual] = ns;
             }
-            fileNamespaces[rel] = ns;
-            fileNamespaces[*actual] = ns;
             documents.push_back(std::move(doc));
             files.push_back({rel, name, r, Stamp(name), ns, &documents.back()});
         }
     }
+    if (packRoots) {
+        std::ranges::stable_sort(files, {}, &File::rel);
+        for (auto& file : files)
+            file.ns = fileNamespaces.at(file.rel);
+    }
     for (size_t i = 0; i < files.size(); i++)
         namespaces[files[i].ns].files.push_back(i);
+    if (packRoots)
+        RegisterPackDefinitions();
     return !files.empty();
 }
 
@@ -486,14 +599,194 @@ const Vars& UiLibrary::GlobalVariables() {
     return globals;
 }
 
-void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
+void UiLibrary::LoadPackResource(std::vector<Def>& records, std::span<const File> layers) {
+    std::map<std::string, Def, std::less<>> definitions;
+    for (const auto& file : layers) {
+        const auto index = static_cast<std::size_t>(&file - files.data());
+        const auto& nsName = file.ns;
+        const auto& doc = *file.document;
+
+        // Unqualified overlay keys resolve against the definitions from the preceding pack.
+        std::unordered_map<std::string, Def*> aliases;
+        for (auto& [key, def] : definitions)
+            aliases.insert_or_assign(SplitName(key), &def);
+
+        using Member = json::Value::Object::value_type;
+        std::vector<const Member*> members;
+        for (const auto& member : doc.ObjectOrEmpty()) {
+            if (member.first != "namespace" && member.second.IsObject())
+                members.push_back(&member);
+        }
+        std::ranges::sort(members, {}, [](const Member* member) -> const std::string& {
+            return member->first;
+        });
+
+        struct PendingArrayEdit {
+            json::Value* root;
+            const json::Value* modifications;
+            std::string_view path;
+            std::size_t depth;
+        };
+
+        std::vector<PendingArrayEdit> pending;
+        std::unordered_map<Def*, json::Value*> edited;
+        const auto writable = [&](Def& def) {
+            auto [entry, inserted] = edited.try_emplace(&def, nullptr);
+            if (inserted) {
+                documents.push_back(*def.json);
+                entry->second = &documents.back();
+                def.json = entry->second;
+                def.sourceFile = index;
+            }
+            return entry->second;
+        };
+
+        for (const auto* member : members) {
+            const auto& [key, value] = *member;
+            if (definitionFilter && !definitionFilter(nsName, file.rel, SplitName(key)))
+                continue;
+            const std::string_view path = key;
+            const auto slash = path.find('/');
+            const bool nested = &file != &layers.front() && slash != std::string_view::npos;
+            const auto alias = aliases.find(std::string(path.substr(0, slash)));
+            Def* def = alias == aliases.end() ? nullptr : alias->second;
+            if (!def && !nested) {
+                const auto existing = definitions.find(key);
+                if (existing != definitions.end())
+                    def = &existing->second;
+            }
+            if (!def) {
+                if (!nested)
+                    definitions.emplace(key, Def{&value, key, nsName, index});
+                continue;
+            }
+
+            auto* root = writable(*def);
+            auto* target = nested ? FindNestedControl(*root, path.substr(slash + 1)) : root;
+            if (!target)
+                continue;
+            if (!target->IsObject()) {
+                *target = value;
+                continue;
+            }
+
+            MergeUiObject(*target, value, roots.size() - file.root);
+            if (const auto* mods = value.Find("modifications"); mods && mods->IsArray()) {
+                const auto depth = static_cast<std::size_t>(std::ranges::count(path, '/'));
+                pending.push_back({root, mods, nested ? path.substr(slash + 1) : std::string_view{}, depth});
+            }
+        }
+
+        // A parent's edits can remove or replace the control selected by a deeper path.
+        std::ranges::stable_sort(pending, std::greater{}, &PendingArrayEdit::depth);
+        for (const auto& edit : pending) {
+            auto* target = edit.depth == 0 ? edit.root : FindNestedControl(*edit.root, edit.path);
+            if (target)
+                ApplyModifications(*target, *edit.modifications);
+        }
+    }
+
+    for (auto it = definitions.rbegin(); it != definitions.rend(); ++it)
+        records.push_back(std::move(it->second));
+}
+
+void UiLibrary::RegisterPackDefinitions() {
+    std::vector<Def> definitions;
+    const auto resources = std::span(files);
+    for (std::size_t first = 0; first < resources.size();) {
+        auto end = first + 1;
+        while (end < resources.size() && resources[end].rel == resources[first].rel)
+            ++end;
+        LoadPackResource(definitions, resources.subspan(first, end - first));
+        first = end;
+    }
+
+    using Name = std::pair<std::string, std::string>;
+
+    struct InheritanceRecord {
+        Name name;
+        Name parent;
+        const json::Value* properties;
+        bool processed = false;
+    };
+
+    std::vector<InheritanceRecord> inheritance;
+    inheritance.reserve(definitions.size());
+    std::map<Name, std::vector<std::size_t>> candidates;
+    for (const auto& definition : definitions) {
+        std::string reference;
+        Name name{definition.ns, SplitName(definition.key, &reference)};
+        if (reference.starts_with('@'))
+            reference.erase(0, 1);
+        const auto dot = reference.find('.');
+        Name parent{dot == std::string::npos || dot == 0 ? definition.ns : reference.substr(0, dot),
+                    dot == std::string::npos ? reference : reference.substr(dot + 1)};
+        candidates[name].push_back(inheritance.size());
+        inheritance.push_back({std::move(name), std::move(parent), definition.json});
+    }
+
+    std::vector<std::size_t> visited(inheritance.size());
+    for (std::size_t index = 0; index < inheritance.size(); ++index) {
+        auto& root = inheritance[index];
+        auto* current = &root;
+        if (root.parent.second.empty())
+            continue;
+
+        root.processed = true;
+        const std::size_t traversal = index + 1;
+        visited[index] = traversal;
+        json::Value assembled = *root.properties;
+        while (current && !current->parent.second.empty()) {
+            const auto group = candidates.find(current->parent);
+            if (group == candidates.end())
+                break;
+
+            current = nullptr;
+            for (const auto candidate : group->second) {
+                if (visited[candidate] == traversal)
+                    continue;
+                visited[candidate] = traversal;
+                const auto& parent = inheritance[candidate];
+                for (const auto& [key, value] : parent.properties->ObjectOrEmpty()) {
+                    if (!value.IsNull() && !assembled.Find(key))
+                        assembled.Set(key, value);
+                }
+                // A parent whose properties are already resolved allows the next homonym to fill gaps.
+                // Otherwise the loader follows its own parent chain.
+                if (!parent.processed) {
+                    current = &inheritance[candidate];
+                    break;
+                }
+            }
+        }
+
+        if (assembled.ObjectOrEmpty().size() != root.properties->ObjectOrEmpty().size()) {
+            documents.push_back(std::move(assembled));
+            root.properties = &documents.back();
+        }
+    }
+
+    for (std::size_t index = 0; index < definitions.size(); ++index) {
+        auto& record = inheritance[index];
+        auto& definition = definitions[index];
+        // The published record carries properties only. A child reference cannot replay this inheritance.
+        if (definition.key.find('$') == std::string::npos)
+            definition.resolvedJson = record.properties;
+        auto& ns = namespaces.at(definition.ns);
+        ns.defs.try_emplace(std::move(record.name.second), std::move(definition));
+    }
+    for (auto& [name, ns] : namespaces)
+        ns.loaded = true;
+}
+
+void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns,
+                              std::span<const std::size_t> entries) {
     ns.loaded = true;
-    for (const size_t index : ns.files) {
+    for (const auto index : entries) {
         const File& file = files[index];
         if (!file.document)
             continue;
-        const json::Value& doc = *file.document;
-        for (const auto& member : doc.ObjectOrEmpty()) {
+        for (const auto& member : file.document->ObjectOrEmpty()) {
             if (member.first == "namespace" || !member.second.IsObject())
                 continue;
             const std::string name = SplitName(member.first);
@@ -512,25 +805,32 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns) {
                     list.emplace_back(rest, &member.second);
                 continue;
             }
-            Def def;
-            def.json = &member.second;
-            def.key = member.first;
-            def.ns = nsName;
-            const json::Value* mods = member.second.Find("modifications");
-            auto existing = ns.defs.find(name);
-            if (mods && mods->IsArray() && existing != ns.defs.end()) {
+
+            Def def{&member.second, member.first, nsName, index};
+            const auto* mods = member.second.Find("modifications");
+            const auto existing = ns.defs.find(name);
+            const bool sameFile =
+                existing != ns.defs.end() && file.rel == files[existing->second.sourceFile].rel;
+            const bool canMerge = !file.replaceDefinitions && existing != ns.defs.end() &&
+                                  (!member.first.contains('@') || member.first == existing->second.key);
+            if (sameFile && (canMerge || (mods && mods->IsArray()))) {
+                json::Value merged = *existing->second.json;
+                MergeUiObject(merged, member.second, roots.size() - file.root);
+                if (mods && mods->IsArray())
+                    ApplyModifications(merged, *mods);
+                documents.push_back(std::move(merged));
+                def.json = &documents.back();
+                def.key = existing->second.key;
+            } else if (mods && mods->IsArray() && existing != ns.defs.end()) {
                 json::Value patched = *existing->second.json;
-                for (const json::Value& mod : mods->ArrayOrEmpty())
-                    ApplyModification(patched, mod);
+                ApplyModifications(patched, *mods);
                 for (const auto& prop : member.second.ObjectOrEmpty())
                     if (prop.first != "modifications" && prop.first != "controls")
                         patched.Set(prop.first, prop.second);
                 documents.push_back(std::move(patched));
                 def.json = &documents.back();
                 def.key = existing->second.key;
-            } else if (!file.replaceDefinitions && existing != ns.defs.end() &&
-                       (!member.first.contains('@') || member.first == existing->second.key)) {
-
+            } else if (canMerge) {
                 json::Value merged = *existing->second.json;
                 for (const auto& prop : member.second.ObjectOrEmpty())
                     merged.Set(prop.first, prop.second);
@@ -561,10 +861,24 @@ std::shared_ptr<UiLibrary> UiLibrary::WithDocument(std::shared_ptr<UiLibrary> ba
     result->documents.push_back(std::move(document));
     auto& space = result->namespaces[ns];
     space.files.push_back(result->files.size());
-    space.loaded = false;
-    space.defs.clear();
-    space.nested.clear();
     result->files.push_back({"<editor>", "<editor>", 0, 0, ns, &result->documents.back(), true});
+    if (result->packRoots) {
+        const auto& editor = result->documents.back();
+        const bool shadowsPackDefinition = std::ranges::any_of(editor.ObjectOrEmpty(), [&](const auto& member) {
+            return member.first != "namespace" && member.second.IsObject() &&
+                   space.defs.contains(SplitName(member.first));
+        });
+        if (shadowsPackDefinition) {
+            for (auto& [name, nameSpace] : result->namespaces)
+                for (auto& [id, def] : nameSpace.defs)
+                    def.resolvedJson = nullptr;
+        }
+        result->LoadNamespace(ns, space, std::span(space.files).last(1));
+    } else {
+        space.loaded = false;
+        space.defs.clear();
+        space.nested.clear();
+    }
     return result;
 }
 
@@ -572,7 +886,7 @@ std::vector<std::string> UiLibrary::References() {
     std::vector<std::string> result;
     for (auto& [name, ns] : namespaces) {
         if (!ns.loaded)
-            LoadNamespace(name, ns);
+            LoadNamespace(name, ns, ns.files);
         for (const auto& [id, def] : ns.defs)
             result.push_back(name + "." + id);
     }
@@ -595,7 +909,7 @@ const UiLibrary::Def* UiLibrary::Find(const std::string& ns, const std::string& 
     if (it == namespaces.end())
         return nullptr;
     if (!it->second.loaded)
-        LoadNamespace(ns, it->second);
+        LoadNamespace(ns, it->second, it->second.files);
     auto def = it->second.defs.find(name);
     return def == it->second.defs.end() ? nullptr : &def->second;
 }
@@ -606,7 +920,7 @@ UiLibrary::Nested(const std::string& ns) {
     if (it == namespaces.end())
         return nullptr;
     if (!it->second.loaded)
-        LoadNamespace(ns, it->second);
+        LoadNamespace(ns, it->second, it->second.files);
     return it->second.nested.empty() ? nullptr : &it->second.nested;
 }
 

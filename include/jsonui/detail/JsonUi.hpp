@@ -4,6 +4,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,6 +20,8 @@ class UiLibrary {
         const json::Value* json = nullptr;
         std::string key;
         std::string ns;
+        std::size_t sourceFile = 0;
+        const json::Value* resolvedJson = nullptr;
     };
 
     void SetRoots(std::vector<std::string> roots);
@@ -95,7 +98,9 @@ class UiLibrary {
         std::unordered_map<std::string, std::vector<std::pair<std::string, const json::Value*>>> nested;
     };
 
-    void LoadNamespace(const std::string& name, Namespace& ns);
+    void LoadNamespace(const std::string& name, Namespace& ns, std::span<const std::size_t> entries);
+    void RegisterPackDefinitions();
+    void LoadPackResource(std::vector<Def>& definitions, std::span<const File> layers);
     static uint64_t Stamp(const std::string& path);
 
     std::vector<std::string> roots;
@@ -157,6 +162,7 @@ struct BuildReport {
     std::unordered_set<std::string> structuralBindings;
     std::unordered_set<std::string> missingControls;
     std::unordered_set<std::string> unresolvedVariables;
+    std::unordered_set<std::string> invalidControls;
 };
 
 std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference, const Vars& rootVars,

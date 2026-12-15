@@ -392,8 +392,10 @@ void Evaluator::FitScrollbars(LNode& node) {
             viewport->scrollOffset = offset;
             viewport->scrollRange = range;
             viewport->p.Set("clips_children", json::Value(true));
-            for (auto* child : content)
+            for (auto* child : content) {
+                child->scrollContent = true;
                 Place(*child, child->ax, child->ay - offset);
+            }
 
             // The bar and track are only shown while there is something to scroll.
             if (range <= 0 && !node.Bool("scrollbar_always_visible", false)) {

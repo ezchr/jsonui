@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
-#include <tuple>
 
 namespace jsonui::detail {
 namespace {
@@ -26,9 +26,13 @@ std::string text(const control& node, const std::string& key) {
     return {};
 }
 
-double precedence(const control& node) {
-    if (const auto* value = node.properties.Find("default_focus_precedence"); value && value->IsNumber())
-        return std::isfinite(value->NumberOr()) ? value->NumberOr() : 0;
+std::int32_t precedence(const control& node) {
+    if (const auto* value = node.properties.Find("default_focus_precedence")) {
+        if (const auto priority = value->GetIf<std::int64_t>(); priority &&
+                                                    *priority >= std::numeric_limits<std::int32_t>::min() &&
+                                                    *priority <= std::numeric_limits<std::int32_t>::max())
+            return static_cast<std::int32_t>(*priority);
+    }
     return 0;
 }
 
@@ -71,75 +75,105 @@ std::string direction_link(const control& node, const std::string& direction) {
     return {};
 }
 
-std::size_t named_target(const frame& scene, std::size_t source, std::size_t boundary,
-                         std::string_view name) {
-
-    std::size_t scope = parent_of(scene, source);
-    for (std::size_t depth = 0; depth < 128; ++depth) {
-        if (boundary != no_control && !within(scene, scope, boundary))
-            scope = boundary;
-        for (std::size_t i = 0; i < scene.controls.size(); ++i) {
-            const auto& node = scene.controls[i];
-            if (focusable(scene, i, boundary) && within(scene, i, scope) &&
-                (node.id == name || node.path == name || text(node, "focus_identifier") == name))
-                return i;
-        }
-        if (scope == boundary || scope == no_control)
-            break;
-        scope = parent_of(scene, scope);
+std::size_t named_target(const frame& scene, std::size_t boundary, std::string_view name) {
+    for (std::size_t i = 0; i < scene.controls.size(); ++i) {
+        const auto* identifier = scene.controls[i].properties.Find("focus_identifier");
+        if (identifier && identifier->IsString() && identifier->StringOrEmpty() == name &&
+            focusable(scene, i, boundary))
+            return i;
     }
     return no_control;
 }
 
-std::string navigation_mode(const control& node, const std::string& direction) {
-    auto mode = text(node, "focus_navigation_mode_" + direction);
-    if (mode.empty())
-        mode = text(node, "focus_nagivation_mode_" + direction);
-    if (mode.empty())
-        mode = text(node, "focus_navigation_mode");
-    return mode;
+bool is_focus_container(const control& node) {
+    const auto* setting = node.properties.Find("focus_container");
+    return setting && setting->BoolOr(setting->IsInteger() && setting->IntegerOr(1) != 0);
 }
 
-struct barrier {
-    std::size_t scope = no_control;
-    std::string mode;
-};
+bool wraps_focus(const control& node) {
+    const auto* setting = node.properties.Find("focus_wrap_enabled");
+    return !setting || setting->BoolOr(!setting->IsInteger() || setting->IntegerOr(1) != 0);
+}
 
-barrier navigation_barrier(const frame& scene, std::size_t current, std::size_t modal,
-                           const std::string& direction) {
-    for (auto scope = parent_of(scene, current); scope != no_control; scope = parent_of(scene, scope)) {
-        if (modal != no_control && !within(scene, scope, modal))
-            break;
-        const auto& node = scene.controls[scope];
-        const auto mode = navigation_mode(node, direction);
-        if (mode == "contained" || mode == "stop" || mode == "custom")
-            return {scope, mode};
+bool accepts_focus(const control& node) {
+    const auto* enabled = node.properties.Find("focus_enabled");
+    return node.enabled && node.bounds.width > 0 && node.bounds.height > 0 && enabled &&
+           enabled->BoolOr(enabled->IsInteger() && enabled->IntegerOr(1) != 0);
+}
+
+std::size_t focus_container_of(const frame& scene, std::size_t index, std::size_t modal) {
+    for (auto scope = index; scope != no_control && within(scene, scope, modal);
+         scope = parent_of(scene, scope)) {
+        if (is_focus_container(scene.controls[scope]))
+            return scope;
     }
-    return {modal, {}};
+    return no_control;
 }
 
-std::size_t restore(const frame& scene, std::size_t current, std::size_t target, std::size_t boundary,
-                    const std::unordered_map<std::string, std::string>& remembered) {
-    if (target == no_control)
-        return target;
-    for (auto scope = parent_of(scene, target); scope != no_control; scope = parent_of(scene, scope)) {
-        if (boundary != no_control && !within(scene, scope, boundary))
-            break;
-        if (within(scene, current, scope))
-            break;
-        const auto& node = scene.controls[scope];
-        if (!flag(node, "use_last_focus"))
+std::size_t remembered_focus(const frame& scene, std::size_t scope,
+                             const std::unordered_map<std::string, std::string>& remembered) {
+    const auto& container = scene.controls[scope];
+    if (!flag(container, "use_last_focus"))
+        return no_control;
+    const auto saved = remembered.find(container.path);
+    if (saved == remembered.end())
+        return no_control;
+    const auto last = find_path(scene, saved->second);
+    return focusable(scene, last, scope) ? last : no_control;
+}
+
+std::size_t custom_focus_target(const frame& scene, std::size_t source, std::size_t modal,
+                                const value& routes,
+                                const std::unordered_map<std::string, std::string>& remembered) {
+    if (!routes.IsArray())
+        return no_control;
+
+    const auto& from = scene.controls[source].bounds;
+    for (const auto& entry : routes.ArrayOrEmpty()) {
+        const auto* container = entry.Find("other_focus_container_name");
+        const auto* inside = entry.Find("focus_id_inside");
+        const auto container_name = container ? container->StringOr("") : std::string{};
+        const auto target_name = inside ? inside->StringOr("") : std::string{};
+        if (container_name.empty() && target_name.empty())
             continue;
-        const auto it = remembered.find(node.path);
-        if (it == remembered.end())
-            continue;
-        const auto last = find_path(scene, it->second);
-        if (focusable(scene, last, boundary) && within(scene, last, scope))
-            return last;
+
+        std::size_t first_container = no_control;
+        std::size_t nearest = no_control;
+        float distance = std::numeric_limits<float>::max();
+        for (std::size_t i = 0; i < scene.controls.size(); ++i) {
+            if (!focusable(scene, i, modal))
+                continue;
+            const auto scope = container_name.empty() ? no_control : focus_container_of(scene, i, modal);
+            if (!container_name.empty() &&
+                (scope == no_control || scene.controls[scope].id != container_name))
+                continue;
+            const auto& node = scene.controls[i];
+            if (!target_name.empty()) {
+                if (node.id == target_name)
+                    return i;
+                continue;
+            }
+            if (first_container == no_control)
+                first_container = scope;
+            const auto& to = node.bounds;
+            const float dx = (to.x + to.width * .5f) - (from.x + from.width * .5f);
+            const float dy = (to.y + to.height * .5f) - (from.y + from.height * .5f);
+            const float squared = dx * dx + dy * dy;
+            if (squared < distance) {
+                nearest = i;
+                distance = squared;
+            }
+        }
+        if (first_container != no_control && !within(scene, source, first_container)) {
+            const auto last = remembered_focus(scene, first_container, remembered);
+            if (last != no_control)
+                return last;
+        }
+        if (nearest != no_control)
+            return nearest;
     }
-    return target;
+    return no_control;
 }
-
 }
 
 std::size_t parent_of(const frame& scene, std::size_t index) noexcept {
@@ -186,12 +220,7 @@ std::size_t modal_boundary(const frame& scene) noexcept {
 
 bool focusable(const control& node) noexcept {
     const auto clip = clipped_bounds(node);
-    if (!node.enabled || clip.width <= 0 || clip.height <= 0 || !flag(node, "focus_enabled", true))
-        return false;
-    if (flag(node, "focus_enabled") || node.properties.Find("focus_identifier"))
-        return true;
-    return node.type == "button" || node.type == "toggle" || node.type == "slider" ||
-           node.type == "edit_box" || node.type == "dropdown";
+    return clip.width > 0 && clip.height > 0 && accepts_focus(node);
 }
 
 bool focusable(const frame& scene, std::size_t index, std::size_t boundary) noexcept {
@@ -211,11 +240,19 @@ std::size_t find_path(const frame& scene, std::string_view path) noexcept {
 
 std::size_t default_focus(const frame& scene, std::size_t boundary) {
     std::size_t best = no_control;
+    std::int32_t best_priority = 0;
+    float best_position = std::numeric_limits<float>::max();
     for (std::size_t i = 0; i < scene.controls.size(); ++i) {
+        const auto& node = scene.controls[i];
         if (!focusable(scene, i, boundary))
             continue;
-        if (best == no_control || precedence(scene.controls[i]) > precedence(scene.controls[best]))
+        const auto priority = precedence(node);
+        const auto position = node.bounds.x + node.bounds.y * scene.viewport.width;
+        if (priority > best_priority || (priority == best_priority && position < best_position)) {
             best = i;
+            best_priority = priority;
+            best_position = position;
+        }
     }
     return best;
 }
@@ -237,92 +274,101 @@ std::size_t next_focus(const frame& scene, std::size_t current, focus_direction 
     }
 
     const auto dir = std::string(axis_name(direction));
-    const auto limits = navigation_barrier(scene, current, modal, dir);
     const auto& source = scene.controls[current];
-    std::string link;
-    for (auto scope = current; scope != no_control; scope = parent_of(scene, scope)) {
-        link = direction_link(scene.controls[scope], dir);
-        if (!link.empty() || scope == limits.scope)
-            break;
-    }
+    const auto link = direction_link(source, dir);
     if (link == "FOCUS_OVERRIDE_STOP")
         return current;
     if (!link.empty()) {
-        const auto target = named_target(scene, current, limits.scope, link);
+        const auto target = named_target(scene, modal, link);
         if (target != no_control)
-            return restore(scene, current, target, limits.scope, remembered);
+            return target;
     }
 
-    const auto a = clipped_bounds(source);
+    const auto& a = source.bounds;
     const bool horizontal = direction == focus_direction::left || direction == focus_direction::right;
     const float sign = direction == focus_direction::left || direction == focus_direction::up ? -1.f : 1.f;
-    const bool magnet = flag(source, "focus_magnet_enabled", true);
-    const float x = a.x + a.width * .5f;
-    const float y = a.y + a.height * .5f;
-    std::size_t best = no_control;
-    auto score = std::tuple{true, std::numeric_limits<double>::infinity()};
-    for (std::size_t i = 0; i < scene.controls.size(); ++i) {
-        if (i == current || !focusable(scene, i, limits.scope))
-            continue;
-        const auto b = clipped_bounds(scene.controls[i]);
-        const double dx = double(b.x + b.width * .5f) - x;
-        const double dy = double(b.y + b.height * .5f) - y;
-        if ((horizontal ? dx : dy) * sign <= 0)
-            continue;
-        const bool overlap = horizontal ? a.y < b.y + b.height && b.y < a.y + a.height
-                                        : a.x < b.x + b.width && b.x < a.x + a.width;
-        const auto cost = std::tuple{magnet && !overlap, dx * dx + dy * dy};
-        if (best == no_control || cost < score) {
-            best = i;
-            score = cost;
+    const float half_width = a.width * .5f;
+    const float half_height = a.height * .5f;
+    // Bedrock starts the directional search two UI units inside the source edge.
+    const float x = a.x + half_width + (horizontal ? sign * (half_width - 2.f) : 0.f);
+    const float y = a.y + half_height + (horizontal ? 0.f : sign * (half_height - 2.f));
+    const float minimum_alignment =
+        std::min(.02f, (horizontal ? half_width : half_height) / std::hypot(half_width, half_height));
+    const auto search = [&](float origin_x, float origin_y, std::size_t scope, bool clipped) {
+        std::size_t best = no_control;
+        float best_distance = std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < scene.controls.size(); ++i) {
+            if (i == current || !within(scene, i, scope))
+                continue;
+            const auto& node = scene.controls[i];
+            if (!(clipped ? focusable(node) : accepts_focus(node)))
+                continue;
+            const auto& b = node.bounds;
+            const float target_x =
+                horizontal ? (sign > 0 ? b.x : b.x + b.width) : std::clamp(origin_x, b.x, b.x + b.width);
+            const float target_y =
+                horizontal ? std::clamp(origin_y, b.y, b.y + b.height) : (sign > 0 ? b.y : b.y + b.height);
+            const float dx = target_x - origin_x;
+            const float dy = target_y - origin_y;
+            const float distance = std::sqrt(dx * dx + dy * dy);
+            const float alignment = distance > std::numeric_limits<float>::epsilon()
+                                        ? sign * (horizontal ? dx : dy) / distance
+                                        : 1.f;
+            if (alignment >= minimum_alignment && distance < best_distance) {
+                best = i;
+                best_distance = distance;
+            }
+        }
+        return best;
+    };
+    auto best = no_control;
+    for (auto scope = current; scope != no_control && within(scene, scope, modal);
+         scope = parent_of(scene, scope)) {
+        if (scene.controls[scope].scroll_content) {
+            best = search(x, y, scope, false);
+            if (best != no_control)
+                break;
         }
     }
-    if (best != no_control)
-        return restore(scene, current, best, limits.scope, remembered);
-    if (limits.mode == "stop")
+    if (best == no_control)
+        best = search(x, y, modal, true);
+    if (best == no_control && wraps_focus(source)) {
+        const float wrap_x = sign > 0 ? 0.f : scene.viewport.width;
+        const float wrap_y = sign > 0 ? 0.f : scene.viewport.height;
+        best = search(horizontal ? wrap_x : x, horizontal ? y : wrap_y, modal, true);
+    }
+    if (best == no_control)
         return current;
-    if (limits.mode == "custom" && limits.scope != no_control) {
-        const auto& container = scene.controls[limits.scope];
-        auto custom = text(container, "focus_container_custom_" + dir);
-        if (custom.empty())
-            custom = text(container, "custom_" + dir);
-        if (custom == "FOCUS_OVERRIDE_STOP")
-            return current;
-        if (!custom.empty()) {
-            const auto target = named_target(scene, current, modal, custom);
 
-            const auto outer = navigation_barrier(scene, limits.scope, modal, dir);
-            if (target != no_control && within(scene, target, outer.scope))
-                return restore(scene, current, target, outer.scope, remembered);
-        }
+    const auto from_scope = focus_container_of(scene, current, modal);
+    const auto to_scope = focus_container_of(scene, best, modal);
+    if (from_scope == no_control)
+        return best;
+
+    const auto& container = scene.controls[from_scope];
+    if (from_scope == to_scope) {
+        const auto& b = scene.controls[best].bounds;
+        const float delta = horizontal ? b.x - a.x : b.y - a.y;
+        return !wraps_focus(container) && delta * sign < 0.f ? current : best;
     }
-    bool wrap = false;
-    for (auto scope = current; scope != no_control; scope = parent_of(scene, scope)) {
-        const auto& node = scene.controls[scope];
-        if (node.properties.Find("focus_wrap_enabled")) {
-            wrap = flag(node, "focus_wrap_enabled");
-            break;
-        }
-        if (scope == limits.scope)
-            break;
-    }
-    if (!wrap)
+
+    const auto mode = text(container, "focus_navigation_mode_" + dir);
+    if (mode == "stop" ||
+        (mode == "contained" && to_scope != no_control && !within(scene, to_scope, from_scope)))
         return current;
-
-    auto edge = std::tuple{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
-    for (std::size_t i = 0; i < scene.controls.size(); ++i) {
-        if (i == current || !focusable(scene, i, limits.scope))
-            continue;
-        const auto b = clipped_bounds(scene.controls[i]);
-        const double cx = b.x + b.width * .5;
-        const double cy = b.y + b.height * .5;
-        const auto cost = std::tuple{(horizontal ? cx : cy) * sign, std::abs(horizontal ? cy - y : cx - x)};
-        if (best == no_control || cost < edge) {
-            best = i;
-            edge = cost;
+    if (mode == "custom") {
+        if (const auto* routes = container.properties.Find("focus_container_custom_" + dir)) {
+            const auto target = custom_focus_target(scene, current, modal, *routes, remembered);
+            if (target != no_control)
+                return target;
         }
     }
-    return best == no_control ? current : restore(scene, current, best, limits.scope, remembered);
+    if (to_scope != no_control && !within(scene, from_scope, to_scope)) {
+        const auto last = remembered_focus(scene, to_scope, remembered);
+        if (last != no_control)
+            return last;
+    }
+    return best;
 }
 
 }

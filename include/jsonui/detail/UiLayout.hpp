@@ -311,6 +311,8 @@ struct LNode {
     float scrollTrackTop = 0, scrollTrackHeight = 0, scrollMax = 0;
     float scrollTrackX = 0, scrollTrackWidth = 0;
     float scrollOffset = 0, scrollRange = 0;
+    bool scrollContent = false;
+    bool scrollHorizontal = false;
     float sliderStart = 0, sliderEnd = 0;
     std::array<float, 4> sliderThumb{};
     bool sliderVertical = false;

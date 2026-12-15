@@ -4,6 +4,7 @@
 #include "jsonui/detail/layout/BindingOrder.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <deque>
 #include <optional>
@@ -13,6 +14,13 @@ namespace jsonui::engine {
 using reference::SplitName;
 
 namespace {
+constexpr std::array<std::string_view, 24> controlTypes{
+    "button", "collection_panel", "custom", "dropdown", "edit_box", "factory", "grid",
+    "grid_page_indicator", "image", "image_cycler", "input_panel", "label", "label_cycler",
+    "panel", "screen", "scrollbar_box", "scroll_track", "scroll_view", "selection_wheel", "slider",
+    "slider_box", "stack_panel", "toggle", "tooltip_trigger",
+};
+
 bool IsNameChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
@@ -197,10 +205,17 @@ class Builder {
           screenBindings(screenBindings) {
     }
 
+    std::unique_ptr<Node> BuildDefinition(const std::string& key, const std::string& ns, const Vars& vars,
+                                          const std::string& parentPath, int depth) {
+        templateNamespace = ns;
+        return BuildTemplate(key, vars, parentPath, depth);
+    }
+
     std::unique_ptr<Node>
     Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Vars& parentVars,
           const std::string& parentPath, int depth,
-          const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr) {
+          const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr,
+          bool updateTemplateNamespace = false) {
         if (depth > 64 || report.nodes >= 100000) {
             report.missingControls.insert("template expansion limit: " + key);
             return nullptr;
@@ -221,12 +236,12 @@ class Builder {
         if (!ref.empty() && ref[0] == '@')
             ref.erase(0, 1);
 
-        const std::string alternate = std::exchange(altNs, {});
         std::vector<Layer> layers;
-        std::string directNs;
         if (!ref.empty()) {
             std::unordered_set<std::string> visited;
-            ResolveChain(ref, ns, layers, 0, parentVars, visited, alternate, &directNs);
+            ResolveChain(ref, ns, layers, 0, parentVars, visited);
+            if (layers.empty() && !overrides.Find("type"))
+                return nullptr;
         }
         layers.push_back({&overrides, ns});
 
@@ -248,13 +263,10 @@ class Builder {
         if (!ref.empty()) {
             const size_t dot = ref.rfind('.');
             defName = dot == std::string::npos ? ref : ref.substr(dot + 1);
-            if (dot != std::string::npos)
+            if (dot != std::string::npos && dot != 0)
                 defNs = ref.substr(0, dot);
-            else if (!directNs.empty())
-                defNs = directNs;
         }
-        // Unqualified names inside this control resolve against the namespace of the reference that
-        // created it (the game's rule); the namespace of the file declaring a child is the fallback.
+        // The instantiated definition supplies the default namespace for inherited children.
         const std::string ownNs = defNs;
         const auto applyNested = [&](const std::string& lookupNs) {
             const auto* nested = library.Nested(lookupNs);
@@ -396,9 +408,31 @@ class Builder {
 
         json::Value substituted = json::Value::MakeObject();
         substituted.As<json::Value::Object>().reserve(propRefs.size());
-        for (const auto& [k, v] : propRefs)
+        const json::Value* packedTexture = nullptr;
+        std::size_t texturePriority = 0;
+        for (const auto& [k, v] : propRefs) {
+            if (k->starts_with(reference::packedTexturePrefix)) {
+                const auto priorityText = std::string_view(*k).substr(reference::packedTexturePrefix.size());
+                std::size_t priority = 0;
+                const auto result = std::from_chars(priorityText.data(), priorityText.data() + priorityText.size(),
+                                                    priority);
+                if (result.ec == std::errc{} && result.ptr == priorityText.data() + priorityText.size() &&
+                    priority > texturePriority) {
+                    texturePriority = priority;
+                    packedTexture = v;
+                }
+                continue;
+            }
             substituted.As<json::Value::Object>().emplace_back(*k,
                                                                Sub(*v, vars, &report.unresolvedVariables));
+        }
+        const auto* type = substituted.Find("type");
+        const auto* renderer = substituted.Find("renderer");
+        const auto kind = type ? type->StringOrEmpty() : std::string();
+        const bool usesSpriteTexture = kind == "image" || kind == "image_cycler" ||
+            (kind == "custom" && renderer && renderer->StringOrEmpty() == "panorama_renderer");
+        if (usesSpriteTexture && packedTexture && (substituted.Find("uv") || substituted.Find("uv_size")))
+            substituted.Set("texture", Sub(*packedTexture, vars, &report.unresolvedVariables));
         if (const json::Value* ignored = substituted.Find("ignored")) {
             json::Value value = *ignored;
             if (value.IsString() && IsExpression(value.StringOrEmpty()) &&
@@ -419,14 +453,35 @@ class Builder {
             }
         }
         node->props = std::move(substituted);
-        if (const json::Value* type = node->props.Find("type"))
-            node->type = type->StringOr("panel");
-        else
+        if (const auto* declaredType = node->props.Find("type")) {
+            node->type = declaredType->StringOrEmpty();
+            if (std::ranges::find(controlTypes, node->type) == controlTypes.end()) {
+                report.invalidControls.insert(ns + "." + node->path + ": invalid control type " +
+                                              declaredType->Dump());
+                return nullptr;
+            }
+        } else {
             node->type = "panel";
+        }
 
         for (const json::Value* b : bindingList) {
             node->bindings.push_back(Sub(*b, vars, &report.unresolvedVariables));
             node->bindingSignatures.push_back(node->bindings.back().Dump());
+        }
+
+        if (updateTemplateNamespace)
+            templateNamespace = defNs;
+        if (node->type == "grid" || node->type == "grid_page_indicator") {
+            if (const json::Value* tmpl = node->props.Find("grid_item_template");
+                tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
+                std::string base = tmpl->StringOrEmpty();
+                if (base[0] == '@')
+                    base.erase(0, 1);
+                const size_t dot = base.find('.');
+                const std::string simple = dot == std::string::npos ? base : base.substr(dot + 1);
+                node->gridTemplate =
+                    BuildTemplate(simple + "@" + base, vars, node->path, depth + 1);
+            }
         }
 
         for (const ChildEntry& entry : childList) {
@@ -434,7 +489,6 @@ class Builder {
             if (!childPatches.empty())
                 if (const auto it = childPatches.find(SplitName(entry.key)); it != childPatches.end())
                     childPending = it->second;
-            altNs = entry.ns;
             auto child = Build(entry.key, *entry.value, ownNs, vars, node->path, depth + 1,
                                childPending.empty() ? nullptr : &childPending);
             if (child)
@@ -451,19 +505,6 @@ class Builder {
                                &entry.second);
             if (child)
                 node->children.push_back(std::move(child));
-        }
-
-        if (node->type == "grid") {
-            if (const json::Value* tmpl = node->props.Find("grid_item_template");
-                tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
-                std::string base = tmpl->StringOrEmpty();
-                if (base[0] == '@')
-                    base.erase(0, 1);
-                const size_t dot = base.find('.');
-                const std::string simple = dot == std::string::npos ? base : base.substr(dot + 1);
-                node->gridTemplate =
-                    Build(simple + "@" + base, json::Value::MakeObject(), ns, vars, node->path, depth + 1);
-            }
         }
 
         std::unordered_map<std::string, std::shared_ptr<Node>> templates;
@@ -513,12 +554,16 @@ class Builder {
             }
             if (const auto* n = factory.Find("control_name");
                 n && n->IsString() && !n->StringOrEmpty().empty()) {
-                std::string ref = n->StringOrEmpty();
-                if (ref[0] == '@')
-                    ref.erase(0, 1);
-                const auto dot = ref.find('.');
-                const auto name = dot == std::string::npos ? ref : ref.substr(dot + 1);
-                addTemplate(name, name + "@" + ref);
+                std::string base;
+                auto name = SplitName(n->StringOrEmpty(), &base);
+                if (base.empty()) {
+                    base = name;
+                    if (const auto dot = name.find('.'); dot != std::string::npos)
+                        name = name.substr(dot + 1);
+                }
+                if (!name.empty() && !base.empty())
+                    if (auto ownTemplate = BuildTemplate(name + "@" + base, vars, node->path, depth + 1))
+                        node->factoryControls.emplace_back(std::move(name), std::move(ownTemplate));
             }
         };
         if (node->type == "factory")
@@ -555,7 +600,7 @@ class Builder {
     const Vars& globals;
     bool deferFactories;
     const Vars* screenBindings;
-    std::string altNs;
+    std::string templateNamespace;
 
     bool EvaluateScreenCondition(const std::string& expression, json::Value& result) const {
         if (!screenBindings)
@@ -624,9 +669,14 @@ class Builder {
         }
     }
 
+    std::unique_ptr<Node> BuildTemplate(const std::string& key, const Vars& vars,
+                                        const std::string& parentPath, int depth) {
+        const auto ns = templateNamespace;
+        return Build(key, json::Value::MakeObject(), ns, vars, parentPath, depth, nullptr, true);
+    }
+
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-                      int depth, const Vars& vars, std::unordered_set<std::string>& visited,
-                      const std::string& alternateNs = {}, std::string* resolvedNs = nullptr) {
+                      int depth, const Vars& vars, std::unordered_set<std::string>& visited) {
         if (depth > 64) {
             report.missingControls.insert("inheritance depth limit: " + ref);
             return;
@@ -635,22 +685,21 @@ class Builder {
         std::string name = ref;
         const size_t dot = ref.find('.');
         if (dot != std::string::npos) {
-            ns = ref.substr(0, dot);
+            if (dot != 0)
+                ns = ref.substr(0, dot);
             name = ref.substr(dot + 1);
         }
         const UiLibrary::Def* def = library.Find(ns, name);
-        if (!def && dot == std::string::npos && !alternateNs.empty() && alternateNs != ns)
-            def = library.Find(alternateNs, name);
-        if (!def && dot == std::string::npos)
-            def = library.Find("common", name);
-        if (def && resolvedNs)
-            *resolvedNs = def->ns;
         if (!def) {
             report.missingControls.insert(ns + "." + name);
             return;
         }
         if (!visited.insert(def->ns + "." + name).second) {
             report.missingControls.insert("cyclic inheritance: " + def->ns + "." + name);
+            return;
+        }
+        if (def->resolvedJson) {
+            out.push_back({def->resolvedJson, def->ns});
             return;
         }
         std::string parent;
@@ -680,7 +729,7 @@ std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference
     const std::string ns = dot == std::string::npos ? "" : reference.substr(0, dot);
     const std::string name = dot == std::string::npos ? reference : reference.substr(dot + 1);
     Vars vars = rootVars;
-    return builder.Build(name + "@" + reference, json::Value::MakeObject(), ns, vars, {}, 0);
+    return builder.BuildDefinition(name + "@" + reference, ns, vars, {}, 0);
 }
 
 std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report) {
@@ -688,7 +737,7 @@ std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factor
         factory.attempted = true;
         Builder builder(library, report, library.GlobalVariables(), true);
         factory.compiled =
-            builder.Build(factory.key, json::Value::MakeObject(), factory.ns,
+            builder.BuildDefinition(factory.key, factory.ns,
                           factory.vars ? *factory.vars : Vars{}, factory.parentPath, factory.depth);
         factory.vars.reset();
     }

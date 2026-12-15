@@ -38,6 +38,8 @@ struct control {
     std::size_t parent_index = no_control;
     float scroll_offset = 0;
     float scroll_range = 0;
+    bool scroll_content = false;
+    bool scroll_horizontal = false;
 
     float slider_start = 0, slider_end = 0;
     rect slider_thumb;

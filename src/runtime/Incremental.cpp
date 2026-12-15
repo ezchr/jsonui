@@ -31,6 +31,7 @@ void ResetLayout(LNode& n) {
     n.scrollTrackTop = n.scrollTrackHeight = n.scrollMax = 0;
     n.scrollTrackX = n.scrollTrackWidth = 0;
     n.scrollOffset = n.scrollRange = 0;
+    n.scrollContent = n.scrollHorizontal = false;
     n.sliderStart = n.sliderEnd = 0;
     n.sliderThumb = {};
     n.sliderVertical = false;

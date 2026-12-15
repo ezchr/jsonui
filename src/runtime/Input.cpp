@@ -355,7 +355,31 @@ std::vector<input_event> input_router::navigate(const frame& scene, focus_direct
     const auto next = detail::next_focus(scene, current, direction, remembered_);
     if (next == no_control)
         return focus(scene, nullptr);
-    return focus(scene, &scene.controls[next]);
+    const auto& target = scene.controls[next];
+    auto events = focus(scene, &target);
+    const auto* scroll = owner(scene, &target, "scroll_view");
+    if (events.empty() || !scroll || !scroll->enabled || scroll->scroll_horizontal || scroll->scroll_range <= 0)
+        return events;
+
+    const auto& bounds = scroll->bounds;
+    const float above = std::max(0.f, bounds.y - target.bounds.y);
+    const float below = std::max(0.f, target.bounds.y + target.bounds.height - bounds.y - bounds.height);
+    if (above <= .125f && below <= .125f)
+        return events;
+
+    double padding = 20;
+    if (const auto* screen = owner(scene, scroll, "screen")) {
+        if (const auto* delta = screen->properties.Find("vertical_scroll_delta")) {
+            const double amount = delta->IsBool() ? double(delta->BoolOr()) : delta->NumberOr(padding);
+            if (std::isfinite(amount))
+                padding = amount;
+        }
+    }
+    const double adjustment = above > below ? -(above + padding) : below + padding;
+    const auto offset = std::clamp(scroll->scroll_offset + adjustment, 0.0, double(scroll->scroll_range));
+    if (offset != scroll->scroll_offset)
+        events.push_back(change(*scroll, "#scroll_offset", value(offset)));
+    return events;
 }
 
 std::vector<input_event> input_router::activate(const frame& scene) {

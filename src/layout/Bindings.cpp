@@ -545,7 +545,7 @@ bool Evaluator::Dynamic(const json::Value& v) {
 namespace {
 // Properties a "#name" entry in the property bag overrides, sorted for binary search: this runs for
 // every bag entry of every control on every layout.
-constexpr std::array<std::string_view, 50> kBagProperties{
+constexpr auto kBagProperties = std::to_array<std::string_view>({
     "allow_clipping",
     "allow_debug_missing_texture",
     "alpha",
@@ -559,8 +559,15 @@ constexpr std::array<std::string_view, 50> kBagProperties{
     "clip_ratio",
     "clips_children",
     "color",
+    "default_focus_precedence",
     "enabled",
     "fill",
+    "focus_change_down",
+    "focus_change_left",
+    "focus_change_right",
+    "focus_change_up",
+    "focus_enabled",
+    "focus_identifier",
     "font_scale_factor",
     "font_size",
     "font_type",
@@ -596,7 +603,7 @@ constexpr std::array<std::string_view, 50> kBagProperties{
     "uv",
     "uv_size",
     "visible",
-};
+});
 static_assert(std::ranges::is_sorted(kBagProperties));
 
 bool BagOverridesProperty(std::string_view prop) {

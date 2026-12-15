@@ -120,6 +120,8 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
                             clip, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
                             parent, n.scrollOffset, n.scrollRange});
     auto& control = out.controls.back();
+    control.scroll_content = n.scrollContent;
+    control.scroll_horizontal = n.scrollHorizontal;
     if (n.IsImage() || n.IsLabel()) {
         auto* color = control.properties.Find("color");
         if (color)
@@ -631,33 +633,6 @@ void screen::apply_input(const std::vector<input_event>& events) {
             !event.action.empty()) {
             p->widgets.cycle(p->output, event.action);
             p->anim.Fire(event.action);
-        }
-        if (event.phase == input_phase::focus) {
-            // Scroll views keep the focused control inside their viewport (gamepad/keyboard navigation).
-            const auto& controls = p->output.controls;
-            for (std::size_t i = 0; i < controls.size(); ++i) {
-                if (controls[i].path != event.path)
-                    continue;
-                const auto& target = controls[i];
-                for (auto at = target.parent_index; at != no_control && at < controls.size();
-                     at = controls[at].parent_index) {
-                    const auto& view = controls[at];
-                    if (view.type != "scroll_view")
-                        continue;
-                    const auto& clip = view.bounds; // the visible region of the scroll view
-                    float delta = 0;
-                    if (target.bounds.y < clip.y)
-                        delta = target.bounds.y - clip.y;
-                    else if (target.bounds.y + target.bounds.height > clip.y + clip.height)
-                        delta = std::min(target.bounds.y - clip.y,
-                                         target.bounds.y + target.bounds.height - (clip.y + clip.height));
-                    if (delta != 0 && view.scroll_range > 0)
-                        p->widgets.scroll_offsets[view.path] =
-                            std::clamp(view.scroll_offset + delta, 0.f, view.scroll_range);
-                    break;
-                }
-                break;
-            }
         }
         if (event.phase == input_phase::activate && p->sounds.size() < 256) {
             for (const auto& c : p->output.controls) {
