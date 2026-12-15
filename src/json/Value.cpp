@@ -6,48 +6,99 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <system_error>
 
 namespace jsonui::json {
+namespace {
+// Keys of one object mostly differ in length or first byte; check those before comparing bytes.
+bool SameKey(const std::string& member, std::string_view key) noexcept {
+    return member.size() == key.size() && (key.empty() || (member[0] == key[0] && member == key));
+}
+}
+
 const Value* Value::Find(std::string_view key) const {
-    if (type != Type::Object)
+    const auto* members = GetIf<Object>();
+    if (!members)
         return nullptr;
-    for (size_t i = object.size(); i-- > 0;)
-        if (object[i].first == key)
-            return &object[i].second;
+    for (auto it = members->rbegin(); it != members->rend(); ++it)
+        if (SameKey(it->first, key))
+            return &it->second;
     return nullptr;
 }
 
 Value* Value::Find(std::string_view key) {
-    return const_cast<Value*>(static_cast<const Value*>(this)->Find(key));
+    return const_cast<Value*>(std::as_const(*this).Find(key));
 }
 
 Value& Value::Set(std::string_view key, Value value) {
-    if (type != Type::Object) {
-        type = Type::Object;
-        object.clear();
-    }
-    for (auto& member : object)
-        if (member.first == key) {
-            member.second = std::move(value);
-            return member.second;
+    if (auto* members = GetIf<Object>()) {
+        for (auto& [member, current] : *members) {
+            if (SameKey(member, key)) {
+                current = std::move(value);
+                return current;
+            }
         }
-    object.emplace_back(std::string(key), std::move(value));
-    return object.back().second;
+    }
+    std::string name(key);
+    if (!IsObject())
+        storage_.emplace<Object>();
+    return As<Object>().emplace_back(std::move(name), std::move(value)).second;
 }
 
 bool Value::Erase(std::string_view key) {
-    if (type != Type::Object)
+    auto* members = GetIf<Object>();
+    if (!members)
         return false;
-    for (size_t i = 0; i < object.size(); i++)
-        if (object[i].first == key) {
-            object.erase(object.begin() + static_cast<long>(i));
+    for (auto it = members->begin(); it != members->end(); ++it) {
+        if (it->first == key) {
+            members->erase(it);
             return true;
         }
+    }
     return false;
 }
 
+void Value::Push(Value value) {
+    if (!IsArray())
+        storage_.emplace<Array>();
+    As<Array>().push_back(std::move(value));
+}
+
+bool Value::operator==(const Value& other) const {
+    if (IsNumber() && other.IsNumber()) {
+        if (IsInteger() && other.IsInteger())
+            return IntegerOr() == other.IntegerOr();
+        return IsInteger() == other.IsInteger() && NumberOr() == other.NumberOr();
+    }
+    return storage_ == other.storage_;
+}
+
+bool Value::Equivalent(const Value& other) const {
+    if (GetType() != other.GetType())
+        return false;
+    if (const auto* array = GetIf<Array>()) {
+        const auto& rhs = other.As<Array>();
+        if (array->size() != rhs.size())
+            return false;
+        for (size_t i = 0; i < array->size(); ++i)
+            if (!(*array)[i].Equivalent(rhs[i]))
+                return false;
+        return true;
+    }
+    if (const auto* object = GetIf<Object>()) {
+        if (object->size() != other.As<Object>().size())
+            return false;
+        for (const auto& [key, value] : *object) {
+            const auto* match = other.Find(key);
+            if (!match || !value.Equivalent(*match))
+                return false;
+        }
+        return true;
+    }
+    return *this == other;
+}
+
 namespace {
-#ifdef JSONUI_REFERENCE_PARSER
 void AppendUtf8(std::string& out, char32_t cp) {
     if (cp < 0x80)
         out += static_cast<char>(cp);
@@ -211,7 +262,7 @@ struct Parser {
                 Value value;
                 if (!ParseValue(value))
                     return false;
-                out.object.emplace_back(std::move(key), std::move(value));
+                out.As<Value::Object>().emplace_back(std::move(key), std::move(value));
                 SkipSpace();
                 if (pos >= text.size() || (text[pos] != ',' && text[pos] != '}'))
                     return Fail("expected ',' or '}'");
@@ -233,7 +284,7 @@ struct Parser {
                 Value value;
                 if (!ParseValue(value))
                     return false;
-                out.array.push_back(std::move(value));
+                out.Push(std::move(value));
                 SkipSpace();
                 if (pos >= text.size() || (text[pos] != ',' && text[pos] != ']'))
                     return Fail("expected ',' or ']'");
@@ -242,8 +293,11 @@ struct Parser {
             }
         }
         if (c == '"') {
-            out.type = Value::Type::String;
-            return ParseString(out.string);
+            std::string text;
+            if (!ParseString(text))
+                return false;
+            out = Value(std::move(text));
+            return true;
         }
         if (text.compare(pos, 4, "true") == 0) {
             pos += 4;
@@ -270,25 +324,25 @@ struct Parser {
         if (pos == start)
             return Fail("unexpected character");
         const std::string number(text.substr(start, pos - start));
+        const bool real = number.find_first_of(".eE") != std::string::npos;
+        if (!real) {
+            const char* first = number.c_str() + (number[0] == '+' ? 1 : 0);
+            std::int64_t integer = 0;
+            const auto parsed = std::from_chars(first, number.c_str() + number.size(), integer);
+            if (parsed.ec == std::errc{} && parsed.ptr == number.c_str() + number.size()) {
+                out = Value::Integer(integer);
+                return true;
+            }
+        }
         char* end = nullptr;
         const double v = std::strtod(number.c_str(), &end);
         if (end != number.c_str() + number.size() || !std::isfinite(v))
             return Fail("bad number");
-        std::int64_t integer;
-        const auto whole = std::from_chars(number.data(), end, integer);
-        if (whole.ec == std::errc{} && whole.ptr == end) {
-            out = Value(integer);
-        } else {
-            std::uint64_t unsignedInteger;
-            const auto unsignedWhole = std::from_chars(number.data(), end, unsignedInteger);
-            out = unsignedWhole.ec == std::errc{} && unsignedWhole.ptr == end ? Value(unsignedInteger)
-                                                                              : Value(v);
-        }
+        out = Value(v);
         return true;
     }
 };
 
-#endif
 void DumpString(std::string& out, const std::string& s) {
     out += '"';
     AppendEscaped(out, s);
@@ -302,60 +356,57 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
             out.append(static_cast<size_t>(l * indent), ' ');
         }
     };
-    switch (j.type) {
+    switch (j.GetType()) {
     case Value::Type::Null:
         out += "null";
         break;
     case Value::Type::Bool:
-        out += j.boolean ? "true" : "false";
+        out += j.BoolOr() ? "true" : "false";
         break;
     case Value::Type::Number: {
-        if (const auto integer = j.Integer()) {
-            out += std::to_string(*integer);
-            break;
-        }
-        if (const auto integer = j.UnsignedInteger()) {
-            out += std::to_string(*integer);
-            break;
-        }
         char buffer[64];
-        if (!std::isfinite(j.number)) {
+        if (j.IsInteger()) {
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(j.IntegerOr()));
+            out += buffer;
+            break;
+        }
+        if (!std::isfinite(j.NumberOr())) {
             out += "null";
             break;
         }
-        if (j.number == std::floor(j.number) && std::fabs(j.number) < 1e15)
-            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(j.number));
+        if (j.NumberOr() == std::floor(j.NumberOr()) && std::fabs(j.NumberOr()) < 1e15)
+            std::snprintf(buffer, sizeof(buffer), "%.1f", j.NumberOr());
         else
-            std::snprintf(buffer, sizeof(buffer), "%.17g", j.number);
+            std::snprintf(buffer, sizeof(buffer), "%.17g", j.NumberOr());
         out += buffer;
         break;
     }
     case Value::Type::String:
-        DumpString(out, j.string);
+        DumpString(out, j.StringOrEmpty());
         break;
     case Value::Type::Array:
         out += '[';
-        for (size_t i = 0; i < j.array.size(); i++) {
+        for (size_t i = 0; i < j.ArrayOrEmpty().size(); i++) {
             if (i)
                 out += ',';
             newline(level + 1);
-            DumpValue(out, j.array[i], indent, level + 1);
+            DumpValue(out, j.ArrayOrEmpty()[i], indent, level + 1);
         }
-        if (!j.array.empty())
+        if (!j.ArrayOrEmpty().empty())
             newline(level);
         out += ']';
         break;
     case Value::Type::Object:
         out += '{';
-        for (size_t i = 0; i < j.object.size(); i++) {
+        for (size_t i = 0; i < j.ObjectOrEmpty().size(); i++) {
             if (i)
                 out += ',';
             newline(level + 1);
-            DumpString(out, j.object[i].first);
+            DumpString(out, j.ObjectOrEmpty()[i].first);
             out += indent >= 0 ? ": " : ":";
-            DumpValue(out, j.object[i].second, indent, level + 1);
+            DumpValue(out, j.ObjectOrEmpty()[i].second, indent, level + 1);
         }
-        if (!j.object.empty())
+        if (!j.ObjectOrEmpty().empty())
             newline(level);
         out += '}';
         break;
@@ -363,7 +414,6 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
 }
 }
 
-#ifdef JSONUI_REFERENCE_PARSER
 bool Value::Parse(std::string_view text, Value& out, std::string& error) {
     if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
         static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF)
@@ -384,7 +434,31 @@ bool Value::Parse(std::string_view text, Value& out, std::string& error) {
     return true;
 }
 
-#endif
+std::string Value::Text() const {
+    switch (GetType()) {
+    case Type::Null:
+        return {};
+    case Type::Bool:
+        return BoolOr() ? "true" : "false";
+    case Type::String:
+        return StringOrEmpty();
+    case Type::Number: {
+        char buffer[64];
+        if (IsInteger())
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(IntegerOr()));
+        else if (!std::isfinite(NumberOr()))
+            return {};
+        else if (NumberOr() == std::floor(NumberOr()) && std::fabs(NumberOr()) < 1e15)
+            std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(NumberOr()));
+        else
+            std::snprintf(buffer, sizeof(buffer), "%g", NumberOr());
+        return buffer;
+    }
+    default:
+        return Dump();
+    }
+}
+
 std::string Value::Dump(int indent) const {
     std::string out;
     DumpValue(out, *this, indent, 0);

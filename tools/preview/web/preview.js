@@ -1,68 +1,89 @@
-import createModule from './jsonui-preview.js';
 import { zipReader } from './zip.js';
 import { createEditor } from './editor.js';
-import { drawSpriteQuad } from './sprite.mjs';
+import { bedrockSheetIndex } from './fonts.js';
+import { createMonacoEditor } from './monaco-editor.js';
+import { packEntries, validRelative, previewRaster, caseIndex, casePath } from './pack-import.js';
+import { hostPayload, platformForProfile } from './preview-data.js';
+import { createWasmBridge, createFrameReader } from './wasm-bridge.js';
+import { runtimeFontPlan, fontResourcePath, needsMinecraftBitmap, bitmapProviders, javaFontVersion, javaFontCache, notoFontUrl, fetchThemeFonts, isSaveShortcut } from './runtime-assets.js';
 const $ = id => document.getElementById(id);
-const canvas = $('canvas');
 const surface = $('surface');
 const stage = $('stage');
+const touchDevice = matchMedia('(pointer: coarse)').matches;
+const nativeEditor = touchDevice;
+const lowMemoryDevice = touchDevice || (navigator.deviceMemory && navigator.deviceMemory <= 4);
 const ctx = surface.getContext('2d', { willReadFrequently: true });
 const status = message => $('status').textContent = message;
-const diag = message => $('diagnostics').textContent = String(message);
-let module;
-try {
-    module = await createModule({ canvas, printErr: console.warn });
-} catch (error) {
-    status('WebAssembly failed to start');
-    diag(error.message);
-    $('empty').textContent = 'The JSON UI engine could not start. Check the deployment and browser console.';
-    $('empty').hidden = false;
-    throw error;
+const setText = (id, value) => { const el = $(id); if (el.textContent !== value) el.textContent = value; };
+const diag = message => setText('diagnostics', String(message));
+let module, fs, bridge, readFrame;
+let engineStopped = true, engineStarting = true;
+let engineError = 'WebAssembly is starting';
+const call = (...args) => {
+    if (engineStopped || !bridge) throw Error(engineError);
+    return bridge(...args);
+};
+function setAssetControls(enabled) {
+    for (const id of ['asset-retry', 'font-files', 'texture-files', 'folder', 'archive', 'vanilla', 'fonts', 'demo'])
+        $(id).disabled = !enabled;
 }
-const fs = module.FS;
-const call = (name, returnType, args = [], values = []) => module.ccall(`jsonui_preview_${name}`, returnType, args, values);
+function stopEngine(error) {
+    engineStopped = true;
+    engineStarting = false;
+    engineError = error?.message || String(error);
+    runtimeError = engineError;
+    playing = false;
+    dirty = false;
+    setAssetControls(false);
+    setCompileState(engineError, 'error');
+    status('Engine unavailable · source is still editable');
+    assetStatus('Engine unavailable · download edits before reloading');
+    $('empty').textContent = `${engineError} Download your source before reloading the page.`;
+    $('empty').hidden = false;
+    stage.dataset.renderState = 'error';
+    setRenderer('software', 'Engine unavailable');
+    updateDiagnostics();
+    console.error('JSON UI engine:', error);
+}
 const fail = () => {
     throw Error(call('error', 'string') || 'jsonui operation failed');
 };
 const bitmapCache = new Map();
 const pending = new Map();
-let archiveRevision = 0;
 const downloads = new Map();
-const fontFaces = new Map();
-let manifest, assetPaths = new Set(), roots = [], definitionRoots = [], definitions = [];
+let fontFallbackTask, assetPreparationTask, themeFontTask;
+let fontFaces = [];
+let fontDescription = 'Built-in fallback bitmap font';
+let currentPlatform = '';
+let manifest, assetPaths = new Set(), assetCase = new Map(), roots = [], definitionRoots = [], definitions = [];
 let playing = true, dirty = true, selected = '', busy = false;
-let indexTask, fontTask;
+let indexTask, vanillaTask;
+const uiFiles = new Map();
+let virtualWidth = 960, virtualHeight = 540;
 const localTextures = new Set();
-let lastTime = 0, frame = null, serial = 0, bitmapFont = null;
-let bitmapAnimating = false, bitmapFrame = 0;
-const bitmapVariantCount = 10;
+let lastDpr = window.devicePixelRatio || 1;
+let lastTime = 0, frame = null, serial = 0;
 let documentName = 'New document', sourceDirty = false, compileTimer = 0, compileError = '', runtimeError = '';
-let packDiagnostics = [], rendererFailures = 0, conduitAvailable = true;
-let pendingPixels = null;
+let packDiagnostics = [], assetDiagnostics = [];
+let manuallySelected = '';
+let currentNamespace = '';
+let editingNow = false, lastBlink = 0;
 const remoteFailures = new Set();
 const packNames = new Map([['/demo', 'Example'], ['/vanilla', 'Vanilla'], ['/custom', 'Custom textures']]);
 const assetStatus = message => $('asset-state').textContent = message;
-const sourceEditor = createEditor({
+let sourceEditor = createEditor({
     textarea: $('source'),
     highlight: $('highlight'),
     lines: $('line-numbers'),
     cursor: $('cursor-position'),
+    native: nativeEditor,
     onChange: () => {
         sourceDirty = true;
         scheduleCompile();
     }
 });
-module.copyUiPixels = destination => {
-    if (!pendingPixels || destination.byteLength !== pendingPixels.byteLength)
-        return false;
-    destination.set(pendingPixels);
-    return true;
-};
 const events = [];
-const phaseNames = [
-    'press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter',
-    'hover leave', 'text submit', 'text selection'
-];
+const phaseNames = ['press', 'release', 'activate', 'cancel', 'focus', 'blur', 'text', 'scroll', 'change', 'hover enter', 'hover leave', 'select', 'deselect'];
 function write(path, bytes) {
     if (!path.startsWith('/') || path.split('/').some(p => p === '..') || /[\\\0]/.test(path))
         throw Error('Unsafe pack path');
@@ -74,7 +95,7 @@ async function cachedFetch(url) {
     const cached = cache && await cache.match(url).catch(() => null);
     if (cached)
         return cached;
-    const response = await fetch(url, { credentials: 'omit' });
+    const response = await fetch(url, { credentials: 'omit', signal: AbortSignal.timeout?.(30000) });
     if (!response.ok)
         throw Error(`${response.status}: ${url}`);
     if (cache)
@@ -82,18 +103,23 @@ async function cachedFetch(url) {
     return response;
 }
 function invalidate() {
+    if (engineStopped) return;
     call('invalidate', null);
     dirty = true;
 }
 async function vanillaFile(path) {
-    if (!assetPaths.has(path))
+    path = casePath(assetPaths, assetCase, path);
+    if (!path)
         return false;
     if (downloads.has(path))
         return downloads.get(path);
     const task = (async () => {
         const url = `https://raw.githubusercontent.com/${manifest.repository}/${manifest.ref}/resource_pack/${path.split('/').map(encodeURIComponent).join('/')}`;
         const response = await cachedFetch(url);
-        write(`/vanilla/${path}`, new Uint8Array(await response.arrayBuffer()));
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        write(`/vanilla/${path}`, bytes);
+        const canonical = fontResourcePath(path);
+        if (canonical && canonical !== path) write(`/vanilla/${canonical}`, bytes);
         return true;
     })();
     downloads.set(path, task);
@@ -110,13 +136,14 @@ async function ensureAssetIndex() {
         return manifest;
     if (!indexTask) {
         indexTask = (async () => {
-            const response = await fetch('assets-manifest.json');
+            const response = await fetch('assets-manifest.json', { signal: AbortSignal.timeout?.(30000) });
             if (!response.ok)
                 throw Error('Minecraft asset index is unavailable');
             const index = await response.json();
             if (!/^[a-f0-9]{40}$/.test(index.ref) || index.repository !== 'Mojang/bedrock-samples' || !Array.isArray(index.files))
                 throw Error('Invalid asset manifest');
             assetPaths = new Set(index.files.filter(path => typeof path === 'string' && validRelative(path)));
+            assetCase = caseIndex(assetPaths);
             manifest = index;
             remoteFailures.clear();
             filterTextures();
@@ -147,56 +174,124 @@ async function fetchVanillaFiles(wanted, progress) {
     return failed;
 }
 
-async function prepareAssets() {
-    if (!fontTask) {
-        fontTask = (async () => {
-            await ensureAssetIndex();
-            const wanted = [...assetPaths].filter(path =>
-                /^font\/[^/]+\.(?:ttf|otf)$/i.test(path) ||
-                /^font\/(?:default8|ascii)\.(?:png|json)$/i.test(path) ||
-                /^font\/default8_[12]\.png$/i.test(path) ||
-                path === 'texts/en_US.lang' || path === 'texts/en_GB.lang');
-            const failed = await fetchVanillaFiles(wanted, (done, total) =>
-                assetStatus(`Loading fonts and text: ${done}/${total}`));
-            call('refresh_language', null);
-            await loadFonts();
-            assetStatus(failed ? 'Textures indexed; some fonts unavailable' : 'Minecraft textures ready · loaded as needed');
-            if (failed)
-                fontTask = undefined;
-        })().catch(error => {
-            assetStatus('Offline · local textures and editor still work');
-            console.warn(error);
-            fontTask = undefined;
+function hasPrimaryBitmap() {
+    return !!fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
+}
+
+async function downloadThemeFonts() {
+    if (themeFontTask) return themeFontTask;
+    themeFontTask = (async () => {
+        const results = await fetchThemeFonts({
+            fetchAsset: cachedFetch,
+            hasFont: font => fs.analyzePath(`/fonts/${font.name}`).exists,
+            writeFont: (font, bytes) => {
+                if (!engineStopped) write(`/fonts/${font.name}`, bytes);
+            }
         });
-    }
-    return fontTask;
+        if (engineStopped) return;
+        if (results.some(result => result.status === 'fulfilled' && result.value)) loadFonts();
+        for (const result of results) if (result.status === 'rejected')
+            assetDiagnostics.push(`Minecraft theme font: ${result.reason?.message || result.reason}`);
+        updateDiagnostics();
+    })().finally(() => { themeFontTask = undefined; });
+    return themeFontTask;
+}
+
+// Optional font resources must never hold startup or template loading hostage.
+// Fetch the primary bitmap first, then other pages/languages in the background.
+async function prepareAssets() {
+    if (assetPreparationTask) return assetPreparationTask;
+    assetPreparationTask = (async () => {
+        // Independent from the Bedrock index and Java client download, including on mobile.
+        const theme = downloadThemeFonts();
+        let plan = { primary: [], additional: [], language: [] }, failed = 0;
+        try {
+            await ensureAssetIndex();
+            plan = runtimeFontPlan(assetPaths);
+            failed += await fetchVanillaFiles(plan.primary, () => {});
+            loadFonts();
+        } catch (error) {
+            assetDiagnostics.push(`Bedrock font index: ${error.message}`);
+        }
+        if (engineStopped) return;
+        const fallback = needsMinecraftBitmap(hasPrimaryBitmap()) ? (async () => {
+            assetStatus('Fetching Minecraft bitmap fonts...');
+            try { await downloadFonts(); }
+            catch (error) { assetDiagnostics.push(`Minecraft font download failed: ${error.message}`); }
+        })() : Promise.resolve();
+        const extra = (async () => {
+            failed += await fetchVanillaFiles([...plan.additional, ...plan.language], (done, total) => {
+                if (hasPrimaryBitmap()) assetStatus(`Loading additional fonts and text: ${done}/${total}`);
+            });
+            if (engineStopped) return;
+            call('refresh_language', null);
+            loadFonts();
+            // Smooth faces are optional and downloaded, not embedded in WASM.
+            if (!fontAsset(['font/smooth/smooth_00.png', 'font/smooth/smooth_00.tga'])) {
+                try {
+                    if (!fs.analyzePath('/fonts/NotoSans.ttf').exists)
+                        write('/fonts/NotoSans.ttf', new Uint8Array(await (await cachedFetch(notoFontUrl)).arrayBuffer()));
+                    loadFonts();
+                } catch (error) { console.warn('Optional smooth font:', error); }
+            }
+        })();
+        const results = await Promise.allSettled([fallback, extra, theme]);
+        for (const result of results) if (result.status === 'rejected') assetDiagnostics.push(`Runtime font assets: ${result.reason?.message || result.reason}`);
+        if (engineStopped) return;
+        loadFonts();
+        assetStatus(`${fontDescription} · textures loaded as needed${failed ? ` · ${failed} assets unavailable` : ''}`);
+        updateDiagnostics();
+    })().catch(error => {
+        if (!engineStopped) {
+            assetDiagnostics.push(`Runtime font assets: ${error.message}`);
+            assetStatus(`${fontDescription} · optional assets unavailable`);
+            updateDiagnostics();
+        }
+    }).finally(() => { assetPreparationTask = undefined; });
+    return assetPreparationTask;
 }
 
 async function downloadVanilla() {
-    await ensureAssetIndex();
-    const wanted = [...assetPaths].filter(path => path.startsWith('ui/'));
-    const failed = await fetchVanillaFiles(wanted, (done, total) =>
-        status(`Importing vanilla UI templates: ${done}/${total}`));
-    if (!definitionRoots.includes('/vanilla'))
-        definitionRoots.push('/vanilla');
-    await prepareAssets();
-    load();
-    if (failed) {
-        packDiagnostics.push(`${failed} vanilla UI downloads failed.`);
-        updateDiagnostics();
+    if (!vanillaTask) {
+        vanillaTask = (async () => {
+            await ensureAssetIndex();
+            const wanted = [...assetPaths].filter(path => path.startsWith('ui/') && path.endsWith('.json'));
+            if (!wanted.length)
+                throw Error('No vanilla UI definitions in the asset index');
+            const failed = await fetchVanillaFiles(wanted, (done, total) =>
+                status(`Loading vanilla UI templates: ${done}/${total}`));
+            const available = wanted.filter(path => fs.analyzePath(`/vanilla/${path}`).exists);
+            if (!available.length)
+                throw Error('Vanilla UI templates could not be downloaded');
+            uiFiles.set('/vanilla', available);
+            if (!definitionRoots.includes('/vanilla'))
+                definitionRoots.push('/vanilla');
+            load();
+            if (failed) {
+                packDiagnostics.push(`${failed} vanilla UI downloads failed. Use Reload or import your UI ZIP.`);
+                updateDiagnostics();
+            }
+        })().finally(() => { vanillaTask = undefined; });
     }
+    return vanillaTask;
+}
+
+let textureNames = [];
+function textureReferences() {
+    const references = new Set(localTextures);
+    for (const path of assetPaths) {
+        if (/^textures\/.*\.(png|tga)$/i.test(path))
+            references.add(path.replace(/\.(png|tga)$/i, ''));
+    }
+    textureNames = [...references].sort();
+    return textureNames;
 }
 
 function filterTextures() {
     const query = $('texture-search').value.trim().toLowerCase();
     const list = $('textures');
     const previous = list.value;
-    const references = new Set(localTextures);
-    for (const path of assetPaths) {
-        if (/^textures\/.*\.(png|tga)$/i.test(path))
-            references.add(path.replace(/\.(png|tga)$/i, ''));
-    }
-    const matches = [...references].filter(path => path.toLowerCase().includes(query)).sort();
+    const matches = textureReferences().filter(path => path.toLowerCase().includes(query)).sort();
     const shown = matches.slice(0, 2000);
     const fragment = document.createDocumentFragment();
     for (const path of shown) {
@@ -236,53 +331,42 @@ async function addTextures(files) {
     invalidate();
 }
 
-function validRelative(path) {
-    return path && !path.startsWith('/') && !/[\\:\0]/.test(path) &&
-        path.split('/').every(part => part && part !== '..' && part !== '.');
-}
-
 async function addPack(entries, name) {
     const pack = `/packs/${++serial}`;
-    const files = entries.filter(entry => validRelative(entry.name));
-    const manifest = files.find(entry => entry.name.endsWith('/manifest.json') || entry.name === 'manifest.json');
-    const uiFile = files.find(entry => /(^|\/)(ui\/[^/]+\.json|__brarchive\/ui\.brarchive)$/i.test(entry.name));
-    const prefix = manifest ? manifest.name.slice(0, -'manifest.json'.length)
-        : uiFile ? uiFile.name.replace(/(ui\/[^/]+\.json|__brarchive\/ui\.brarchive)$/i, '') : '';
+    const files = packEntries(entries, name);
+    if (!files.length)
+        throw Error('No supported UI or resource-pack files found');
     let total = 0;
     let count = 0;
-    let hasUi = false;
-    const textures = [];
+    const textures = [], documents = [];
     for (const entry of files) {
-        if (!entry.name.startsWith(prefix))
-            continue;
-        const relative = entry.name.slice(prefix.length);
-        const resourceArchive = /^__brarchive\/(ui|textures|font|texts)(\/.*)?\.brarchive$/.test(relative);
-        const metadata = relative === 'manifest.json' || relative === 'texture_backwards_compatibility_mapping.json';
-        if (!validRelative(relative) || !(resourceArchive || metadata || /^(ui|textures|font|texts)\//.test(relative)))
-            continue;
+        const relative = entry.path;
         if (entry.size > 32 * 1024 * 1024)
-            continue;
+            throw Error(`Pack file ${relative} exceeds 32 MiB`);
+        if (Number.isFinite(entry.size) && total + entry.size > 256 * 1024 * 1024)
+            throw Error('Pack exceeds the 256 MiB preview limit');
         const data = await entry.read();
         total += data.length;
         if (total > 256 * 1024 * 1024)
             throw Error('Pack exceeds the 256 MiB preview limit');
         write(`${pack}/${relative}`, data);
-        hasUi ||= relative.startsWith('ui/') || relative === '__brarchive/ui.brarchive' ||
-            relative.startsWith('__brarchive/ui/');
+        const canonical = fontResourcePath(relative);
+        if (canonical && canonical !== relative) write(`${pack}/${canonical}`, data);
+        if (/^ui\/.*\.json$/i.test(relative))
+            documents.push(relative);
         if (/^textures\/.*\.(png|tga)$/i.test(relative))
             textures.push(relative.replace(/\.(png|tga)$/i, ''));
         if (++count % 50 === 0)
-            status(`Importing ${name}: ${count} files`);
+            status(`Importing ${name}: ${count}/${files.length} files`);
     }
-    if (!count)
-        throw Error('No supported resource-pack files found');
     roots.splice(1, 0, pack);
-    if (hasUi)
+    if (documents.length) {
         definitionRoots.unshift(pack);
+        uiFiles.set(pack, documents.sort());
+    }
     packNames.set(pack, name);
     try {
         load();
-        await loadFonts();
         for (const texture of textures)
             localTextures.add(texture);
         remoteFailures.clear();
@@ -291,6 +375,8 @@ async function addPack(entries, name) {
         roots = roots.filter(root => root !== pack);
         definitionRoots = definitionRoots.filter(root => root !== pack);
         packNames.delete(pack);
+        uiFiles.delete(pack);
+        load();
         throw error;
     }
 }
@@ -315,6 +401,7 @@ async function openArchive(file) {
     const zip = zipReader(new Uint8Array(await file.arrayBuffer()));
     await addPack(zip.names.filter(name => !name.endsWith('/')).map(name => ({
         name,
+        size: zip.size(name),
         read: () => zip.read(name)
     })), file.name);
 }
@@ -334,12 +421,12 @@ function updateDiagnostics() {
         messages.push(`Renderer: ${runtimeError}`);
     if (frame?.missing?.length)
         messages.push('Missing definitions:\n' + frame.missing.slice(0, 60).join('\n'));
-    if (frame?.invalid?.length)
-        messages.push('Invalid controls:\n' + frame.invalid.slice(0, 60).join('\n'));
     if (frame?.unresolved?.length)
         messages.push('Unresolved variables:\n' + frame.unresolved.slice(0, 60).join('\n'));
     if (packDiagnostics.length)
         messages.push('Resource packs:\n' + packDiagnostics.slice(0, 40).join('\n'));
+    if (assetDiagnostics.length)
+        messages.push('Runtime assets:\n' + assetDiagnostics.slice(-20).join('\n'));
     if (remoteFailures.size)
         messages.push('Unavailable textures:\n' + [...remoteFailures].slice(0, 40).join('\n'));
     diag(messages.join('\n\n') || 'No errors.');
@@ -355,9 +442,23 @@ function setEntries(choices, name) {
     $('entry').value = name;
 }
 
-function compileDocument(preferred = selected) {
+function compileDocument(preferred = '') {
     clearTimeout(compileTimer);
-    const raw = call('compile', 'string', ['string', 'string', 'string'], [sourceEditor.value, preferred || '', $('bindings').value]);
+    if (engineStopped) {
+        setCompileState(engineStarting ? 'Waiting for WebAssembly...' : engineError, engineStarting ? 'pending' : 'error');
+        return false;
+    }
+    let raw;
+    try {
+        syncPlatform();
+        raw = call('compile', 'string', ['string', 'string', 'string', 'string'],
+            [sourceEditor.value, preferred || manuallySelected, hostPayload($('bindings').value), $('fragment-scope').value.trim()]);
+    } catch (error) {
+        compileError = error.message;
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
     if (!raw) {
         compileError = call('error', 'string') || 'JSON UI compilation failed';
         setCompileState(compileError, 'error');
@@ -365,11 +466,16 @@ function compileDocument(preferred = selected) {
         return false;
     }
     const result = JSON.parse(raw);
+    if (currentNamespace !== result.namespace) manuallySelected = '';
+    currentNamespace = result.namespace;
     selected = result.selected;
+    if (manuallySelected && !result.definitions.includes(manuallySelected)) manuallySelected = '';
+    $('fragment-scope').value = result.namespace;
     setEntries(result.definitions, selected);
     compileError = '';
     runtimeError = '';
     setCompileState(`Compiled ${selected}`, 'ok');
+    stage.dataset.renderState = 'pending';
     $('empty').hidden = true;
     events.length = 0;
     $('events').textContent = '';
@@ -380,6 +486,10 @@ function compileDocument(preferred = selected) {
 
 function scheduleCompile() {
     clearTimeout(compileTimer);
+    if (engineStopped) {
+        setCompileState(engineStarting ? 'Waiting for WebAssembly...' : engineError, engineStarting ? 'pending' : 'error');
+        return;
+    }
     setCompileState($('live').checked ? 'Waiting for edits...' : 'Unsaved changes · Run to preview', 'pending');
     if ($('live').checked && !busy)
         compileTimer = setTimeout(() => compileDocument(), 320);
@@ -387,33 +497,47 @@ function scheduleCompile() {
 
 function setDocument(text, name, preferred = '') {
     clearTimeout(compileTimer);
+    manuallySelected = '';
+    currentNamespace = '';
     documentName = name;
     $('document-name').textContent = name;
     $('document-name').title = name;
     sourceEditor.value = text;
     sourceDirty = false;
+    $('fragment-scope').value = preferred.includes('.') ? preferred.split('.')[0] : 'preview';
     compileDocument(preferred);
 }
 
+// The native $variable profile ($desktop_screen, $touch, safe zones...) belongs to the engine.
+function syncPlatform() {
+    const next = platformForProfile($('host-profile').value);
+    if (next === currentPlatform)
+        return false;
+    if (!call('platform', 'number', ['string'], [next]))
+        throw Error(`Unknown platform ${next}`);
+    currentPlatform = next;
+    return true;
+}
+
 function load() {
-    const result = call('load', 'string', ['string'], [JSON.stringify({
-        ui: definitionRoots, assets: roots, texture_mounts: { InAppPackage: ['/demo'] },
-    })]);
+    syncPlatform();
+    const result = call('load', 'string', ['string'], [JSON.stringify({ ui: definitionRoots, assets: roots })]);
     if (!result)
         fail();
-    ++archiveRevision;
-    for (const [key, bitmap] of bitmapCache)
-        if (key.startsWith('archive:')) {
-            bitmap?.close?.();
-            bitmapCache.delete(key);
-        }
     const parsed = JSON.parse(result);
     definitions = parsed.definitions;
     packDiagnostics = parsed.diagnostics;
     $('packs').textContent = definitionRoots.length ? definitionRoots.map(root => packNames.get(root) || root).join(' · ') : 'No UI templates imported';
     $('control-count').textContent = definitions.length ? `${definitions.length} templates` : 'No templates imported';
     filter();
+    filterUiFiles();
+    $('namespaces').replaceChildren(...[...new Set(definitions.map(name => name.split('.')[0]))].map(name => {
+        const option = document.createElement('option');
+        option.value = name;
+        return option;
+    }));
     status(definitions.length ? `${definitions.length} templates loaded` : 'Standalone editor');
+    loadFonts(false);
     if (sourceEditor.value.trim())
         compileDocument();
     updateDiagnostics();
@@ -434,6 +558,38 @@ function filter() {
     }
     list.replaceChildren(fragment);
     list.value = previous || selected;
+    if (!list.value && list.options.length) list.selectedIndex = 0;
+    $('open-template').disabled = $('insert-template').disabled = !list.value;
+}
+
+function filterUiFiles() {
+    const query = $('file-search').value.trim().toLowerCase();
+    const list = $('ui-files');
+    const previous = list.value;
+    const fragment = document.createDocumentFragment();
+    let count = 0;
+    for (const root of definitionRoots) {
+        for (const path of uiFiles.get(root) || []) {
+            if (path.endsWith('/_ui_defs.json') || path.endsWith('/_global_variables.json')) continue;
+            const label = `${path} · ${packNames.get(root) || root}`;
+            if (!label.toLowerCase().includes(query)) continue;
+            const option = document.createElement('option');
+            option.value = `${root}/${path}`;
+            option.textContent = label;
+            fragment.append(option);
+            ++count;
+        }
+    }
+    list.replaceChildren(fragment);
+    list.value = previous;
+    if (!list.value && list.options.length) list.selectedIndex = 0;
+    $('open-ui-file').disabled = !list.value;
+    $('file-count').textContent = `${count} UI files`;
+}
+
+function openUiFile() {
+    const path = $('ui-files').value;
+    if (path && confirmReplace()) setDocument(readText(path), path.split('/').pop());
 }
 
 function openDefinition(name) {
@@ -447,9 +603,20 @@ function openDefinition(name) {
 }
 
 function apply() {
+    if (engineStopped) return compileDocument();
     if (!selected || $('compile-state').dataset.state === 'error' || $('compile-state').dataset.state === 'pending')
         return compileDocument();
-    if (!call('bindings', 'number', ['string'], [$('bindings').value])) {
+    let payload;
+    if (syncPlatform())
+        return compileDocument();
+    try { payload = hostPayload($('bindings').value); }
+    catch (error) {
+        compileError = error.message;
+        setCompileState(compileError, 'error');
+        updateDiagnostics();
+        return false;
+    }
+    if (!call('bindings', 'number', ['string'], [payload])) {
         compileError = call('error', 'string') || 'Invalid host data';
         setCompileState(compileError, 'error');
         updateDiagnostics();
@@ -462,55 +629,32 @@ function apply() {
     return true;
 }
 
-function imageKey(path, archived, provider) {
-    return archived ? `archive:${archiveRevision}:${provider}:${path}` : path;
-}
-
-function archivedBytes(path, provider = 'InUserPackage') {
-    const size = call('read_texture', 'number', ['string', 'string'], [path, provider]);
-    const start = call('texture_data', 'number');
-    return size && start ? module.HEAPU8.slice(start, start + size) : null;
-}
-
-async function image(path, archived = false, provider = 'InUserPackage') {
-    const key = imageKey(path, archived, provider);
-    if (bitmapCache.has(key))
-        return bitmapCache.get(key);
-    if (pending.has(key))
-        return pending.get(key);
+async function image(path) {
+    if (bitmapCache.has(path))
+        return bitmapCache.get(path);
+    if (pending.has(path))
+        return pending.get(path);
     const promise = (async () => {
-        let bytes;
-        if (archived) {
-            bytes = archivedBytes(path, provider);
-            if (!bytes)
-                throw Error(`Could not read archived texture ${path}`);
-        } else {
-            bytes = fs.readFile(path);
-        }
-        if (path.endsWith('.tga'))
+        const bytes = fs.readFile(path);
+        if (/\.tga$/i.test(path))
             return decodeTga(bytes);
         return createImageBitmap(new Blob([bytes], { type: 'image/png' }));
     })();
-    pending.set(key, promise);
+    pending.set(path, promise);
     try {
         const img = await promise;
-        if (key !== imageKey(path, archived, provider)) {
-            img.close();
-            return null;
-        }
-        bitmapCache.set(key, img);
+        bitmapCache.set(path, img);
         dirty = true;
         return img;
     }
     catch (e) {
         console.warn(path, e);
-        if (key === imageKey(path, archived, provider))
-            bitmapCache.set(key, null);
+        bitmapCache.set(path, null);
         dirty = true;
         return null;
     }
     finally {
-        pending.delete(key);
+        pending.delete(path);
     }
 }
 function decodeTga(bytes) {
@@ -537,7 +681,7 @@ async function missingTexture(ref) {
         return;
     const key = `remote:${ref}`;
     const candidates = /\.(png|tga)$/i.test(ref) ? [ref] : [`${ref}.png`, `${ref}.tga`];
-    const path = candidates.find(p => assetPaths.has(p));
+    const path = candidates.map(p => casePath(assetPaths, assetCase, p)).find(Boolean);
     if (!path) {
         remoteFailures.add(ref);
         return;
@@ -563,10 +707,18 @@ async function missingTexture(ref) {
     }
 }
 function findAsset(name) {
-    const names = Array.isArray(name) ? name : [name];
     for (const root of roots) {
-        for (const candidate of names) {
-            const path = `${root}/${candidate}`;
+        const path = `${root}/${name}`;
+        if (fs.analyzePath(path).exists)
+            return path;
+    }
+    return null;
+}
+
+function fontAsset(names) {
+    for (const root of roots) {
+        for (const name of names) {
+            const path = `${root}/${name}`;
             if (fs.analyzePath(path).exists)
                 return path;
         }
@@ -574,509 +726,155 @@ function findAsset(name) {
     return null;
 }
 
-const themeFonts = [
-    { family: 'MinecraftTen', paths: ['font/minecraft-ten.ttf', 'font/MinecraftTen.ttf'] },
-    { family: 'MinecraftSeven', paths: ['font/MinecraftSeven.ttf'] },
-    { family: 'MinecraftFive', paths: ['font/MinecraftFive-Regular.ttf'] }
-];
-module.isUiFontAvailable = font => font === 0 || fontFaces.has(themeFonts[font - 1]?.family);
+// Fonts are rendered by the engine from the asset roots (font/default8.png, glyph_XX.png,
+// ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, TrueType files).
+function loadFonts(reload = true) {
+    if (engineStopped) return fontDescription;
+    const description = call(reload ? 'reload_fonts' : 'font_description', 'string') || fontDescription;
+    // Fetch the actual registered faces and aliases only when the font repository changes.
+    fontFaces = JSON.parse(call('font_faces', 'string'));
 
-function bitmapGeometry(metadata) {
-    const {
-        ascii_extended: extended = false,
-        ascii_character_height: height = extended === true ? 12 : 8,
-        ascii_character_y_offset: offset = extended === true ? -3 : 0,
-    } = metadata ?? {};
-    const valid = Number.isInteger(height) && height >= 8 && height <= 16 &&
-        Number.isInteger(offset) && offset >= -128 && offset <= 128 &&
-        typeof extended === 'boolean';
-    return { glyphHeight: valid ? height : 8, yOffset: valid ? offset : 0, extended: valid && extended };
+    const primary = fontAsset(['font/default8.png', 'font/default8.tga', 'texts/en_US/font/default8.png', 'texts/en_US/font/default8.tga']);
+    fontDescription = primary?.startsWith('/vanilla/') ? `Minecraft Bedrock bitmap · ${description}` :
+        primary?.startsWith('/javafont/') ? `Minecraft Java bitmap (Bedrock layout) · ${description}` :
+        primary ? `Resource pack bitmap · ${description}` : description;
+    $('font-state').textContent = fontDescription;
+    $('font-state').title = fontDescription;
+    dirty = true;
+    return fontDescription;
 }
 
-// The Bedrock bitmap slots outside printable ASCII. Extended mode moves the
-// legacy Greek slots to the additional pages and leaves their old cells empty.
-const bitmapSharedSlots = [
-    [0, 'ÀÁÂÈÊËÍÓÔÕÚßãõğİıŒœŞşŴŵžȇ§©™®–‘’'],
-    [127, '“ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿”¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐'],
-    [192, '└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀'],
-    [236, '∞∅∈∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■—'],
-];
-const bitmapExtendedSlots = [
-    [256, 'ĄąĆćĘęŁłŃńŚśŹźŻżÃÏÝýČčĎďĚěĞĹĺĽľŇ'],
-    [288, 'ňŐőŔŕŘřŠšŤťŮůŰűŽАБВГҐДЕЄЁЖЗИІЙЇК'],
-    [320, 'ЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгґдеєёжз'],
-    [352, 'иійїклмнопрстуфхцчшщъыьэюя…ΆΈΉΊΌ'],
-    [384, 'ΎΏΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩΪΫάέήί'],
-    [416, 'όύώαβγδεζηθικλμνξοπρςστυφχψωϊϋΐΰ'],
-    [448, '„'],
-];
-function bitmapSlotMap(extended) {
-    const groups = extended ? bitmapExtendedSlots : [[224, 'αβΓπΣσμτΦΘΩδ']];
-    const slots = new Map();
-    for (const [first, chars] of [...bitmapSharedSlots, ...groups]) {
-        let index = first;
-        for (const char of chars)
-            slots.set(char, index++);
-    }
-    return slots;
+async function pngBytes(canvasElement) {
+    const blob = await new Promise(resolve => canvasElement.toBlob(resolve, 'image/png'));
+    if (!blob) throw Error('PNG encoding failed');
+    return new Uint8Array(await blob.arrayBuffer());
 }
 
-function bitmapCandidates({ pages, cellsPerPage, slots, extended }) {
-    const mapped = new Set(slots.values());
-    const candidates = new Map();
-    const limit = extended ? 449 : 256;
-    for (const [index, page] of pages.entries()) {
-        if (!page)
-            continue;
-        const start = index * cellsPerPage;
-        for (let cell = 0; cell < cellsPerPage && start + cell < limit; ++cell) {
-            const slot = start + cell;
-            // The reverse table's empty entries use the NUL character's space advance.
-            const width = (slot >= 32 && slot <= 126) || mapped.has(slot) ? page.advances[cell] : 4;
-            if (!candidates.has(width))
-                candidates.set(width, []);
-            candidates.get(width).push({ page, cell });
-        }
-    }
-    return candidates;
-}
-
-function bitmapMetrics(atlas, { glyphHeight, yOffset }, cellsPerPage, firstPage) {
-    const cellWidth = Math.floor(atlas.width / 16);
-    const cellHeight = Math.floor(atlas.height * glyphHeight / 128);
-    if (!cellWidth || !cellHeight || cellHeight * (cellsPerPage / 16) > atlas.height ||
-        atlas.width > 2048 || atlas.height > 2048)
-        return null;
-
-    const surface = document.createElement('canvas');
-    surface.width = atlas.width;
-    surface.height = atlas.height;
-    const pixels = surface.getContext('2d', { willReadFrequently: true });
-    pixels.drawImage(atlas, 0, 0);
-    const rgba = pixels.getImageData(0, 0, atlas.width, atlas.height).data;
-    const advances = new Float32Array(cellsPerPage);
-    for (let code = 0; code < advances.length; ++code) {
-        const x = (code % 16) * cellWidth, y = Math.floor(code / 16) * cellHeight;
-        let ink = cellWidth;
-        for (; ink > 0; --ink) {
-            let row = 0;
-            while (row < cellHeight && rgba[4 * ((y + row) * atlas.width + x + ink - 1) + 3] === 0)
-                ++row;
-            if (row < cellHeight)
-                break;
-        }
-        advances[code] = ink * 8 / cellWidth + 1;
-    }
-    if (firstPage)
-        advances[32] = 4;
-    return { atlas, rgba, advances, cellWidth, cellHeight, glyphHeight, yOffset };
-}
-
-async function loadBitmapPage(name, bytes, geometry, cellsPerPage, firstPage) {
-    if (!bytes)
-        return null;
-    let atlas;
-    try {
-        atlas = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-        const metrics = bitmapMetrics(atlas, geometry, cellsPerPage, firstPage);
-        if (metrics)
-            return metrics;
-    }
-    catch (error) {
-        console.warn(name, error);
-    }
-    atlas?.close();
-    return null;
-}
-
-async function loadBitmapFont() {
-    for (const name of ['font/default8.png', 'font/ascii.png', '/font-cache/ascii.png']) {
-        const legacy = name.startsWith('/');
-        const bytes = legacy ? (fs.analyzePath(name).exists ? fs.readFile(name) : null) : archivedBytes(name);
-        if (!bytes)
-            continue;
-        const sidecar = legacy ? null : archivedBytes(name.replace(/\.png$/, '.json'));
-        let metadata;
-        if (sidecar) {
-            try { metadata = JSON.parse(new TextDecoder().decode(sidecar)); }
-            catch { metadata = null; }
-        }
-        const geometry = bitmapGeometry(metadata);
-        const bedrock = name === 'font/default8.png';
-        const cellsPerPage = 16 * Math.floor(128 / geometry.glyphHeight);
-        const page = await loadBitmapPage(name, bytes, geometry, cellsPerPage, true);
-        if (!page)
-            continue;
-        const pages = [page];
-        if (bedrock && geometry.extended) {
-            for (let index = 1; index < 3; ++index) {
-                const path = `font/default8_${index}.png`;
-                pages.push(await loadBitmapPage(path, archivedBytes(path), geometry, cellsPerPage, false));
-            }
-        }
-        return {
-            pages, cellsPerPage, extended: geometry.extended,
-            slots: bedrock ? bitmapSlotMap(geometry.extended) : null,
-        };
-    }
-    return null;
-}
-
-function closeBitmapFont(font) {
-    for (const page of font?.pages ?? [])
-        page?.atlas.close();
-}
-
-async function loadFonts() {
-    for (const { family, paths } of themeFonts) {
-        const path = findAsset(paths);
-        const previous = fontFaces.get(family);
-        if (path && previous?.path === path && previous.revision === archiveRevision)
-            continue;
-        if (previous) {
-            document.fonts.delete(previous.font);
-            fontFaces.delete(family);
-        }
-        if (path) {
-            try {
-                const font = new FontFace(family, fs.readFile(path));
-                await font.load();
-                document.fonts.add(font);
-                fontFaces.set(family, { font, path, revision: archiveRevision });
-            }
-            catch (e) {
-                console.warn(e);
-            }
-        }
-    }
-    const revision = archiveRevision;
-    const bitmap = await loadBitmapFont();
-    if (revision !== archiveRevision) {
-        closeBitmapFont(bitmap);
-        return;
-    }
-    closeBitmapFont(bitmapFont);
-    bitmapFont = bitmap;
-    invalidate();
-}
+// Java Edition bitmap glyphs re-packed into Bedrock's default8 and glyph_00 sheets for the
+// engine when no Bedrock font pages are available (only 8-texel cells are used).
 async function downloadFonts() {
-    status('Looking up official Minecraft client assets...');
-    const m = await (await cachedFetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json')).json();
-    const latest = m.versions.find(v => v.id === m.latest.release);
-    const version = await (await cachedFetch(latest.url)).json();
-    const client = version.downloads.client;
-    if (client.size > 150 * 1024 * 1024)
-        throw Error('Client download exceeds limit');
-    status('Downloading client assets for fonts...');
-    const data = new Uint8Array(await (await cachedFetch(client.url)).arrayBuffer());
-    const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', data)), x => x.toString(16).padStart(2, '0')).join('');
-    if (digest !== client.sha1)
-        throw Error('Client download checksum mismatch');
-    const zip = zipReader(data);
-    for (const file of ['ascii.png', 'accented.png', 'nonlatin_european.png']) {
-        const name = `assets/minecraft/textures/font/${file}`;
-        if (zip.names.includes(name))
-            write(`/font-cache/${file}`, await zip.read(name));
-    }
-    const unicode = zip.names.find(n => n.includes('font/unifont_all_no_pua') && n.endsWith('.zip'));
-    if (unicode) {
-        const inner = zipReader(await zip.read(unicode));
-        const hex = inner.names.find(n => n.endsWith('.hex'));
-        if (hex)
-            write('/font-cache/unifont.hex', await inner.read(hex));
-    }
-    await loadFonts();
-    status('Minecraft font assets downloaded; using browser fallback for unsupported glyphs');
-}
-function fontFamily(font) {
-    const families = [
-        'monospace',
-        'MinecraftTen, monospace',
-        'MinecraftSeven, monospace',
-        'MinecraftFive, monospace'
-    ];
-    return families[font] || 'monospace';
-}
-const bitmapFormatColors = new Map([
-    ['0', 0x000000], ['1', 0x0000aa], ['2', 0x00aa00], ['3', 0x00aaaa],
-    ['4', 0xaa0000], ['5', 0xaa00aa], ['6', 0xffaa00], ['7', 0xaaaaaa],
-    ['8', 0x555555], ['9', 0x447fff], ['a', 0x55ff55], ['b', 0x55ffff],
-    ['c', 0xff5555], ['d', 0xff55ff], ['e', 0xffff55], ['f', 0xffffff],
-    ['g', 0xded605], ['h', 0xe3d4d1], ['i', 0xcecaca], ['j', 0x443a3b],
-    ['m', 0xee222c], ['n', 0xb4684d], ['p', 0xdeb12d], ['q', 0x11a036],
-    ['s', 0x2cbaa8], ['t', 0x21497b], ['u', 0x9a5cc6], ['v', 0xec7214],
-    ['w', 0x8cb3ff],
-].map(([code, value]) => [code, [(value >> 16) / 255, ((value >> 8) & 255) / 255, (value & 255) / 255]]));
-
-function bitmapRun(text, font, initialStyle = {}) {
-    if (font !== 0 || !bitmapFont)
-        return null;
-    const { slots, pages, cellsPerPage } = bitmapFont;
-    const entries = [];
-    let { color, bold = false, italic = false, obfuscated = false } = initialStyle;
-    for (let offset = 0; offset < text.length;) {
-        const code = text.codePointAt(offset);
-        offset += code > 0xffff ? 2 : 1;
-        if (slots && code === 0xa7) {
-            const format = text[offset];
-            const tint = bitmapFormatColors.get(format);
-            if (tint || format === 'k' || format === 'l' || format === 'o' || format === 'r') {
-                if (format === 'r') {
-                    color = undefined;
-                    bold = false;
-                    italic = false;
-                    obfuscated = false;
-                } else if (format === 'k') {
-                    obfuscated = true;
-                } else if (format === 'l') {
-                    bold = true;
-                } else if (format === 'o') {
-                    italic = true;
-                } else {
-                    color = tint;
-                }
-                ++offset;
+    if (fontFallbackTask)
+        return fontFallbackTask;
+    fontFallbackTask = (async () => {
+        const cache = globalThis.caches ? await caches.open(javaFontCache).catch(() => null) : null;
+        const key = name => new URL(`./runtime-font-cache/${name}`, location.href).href;
+        const install = async (sheet, page0, unicode) => {
+            if (engineStopped) return;
+            write('/javafont/font/default8.png', sheet);
+            write('/javafont/font/glyph_00.png', page0);
+            if (unicode) write('/fonts/unifont.hex', unicode);
+            loadFonts();
+            invalidate();
+        };
+        if (cache) {
+            const [sheet, page, unicode] = await Promise.all(['default8.png', 'glyph_00.png', 'unifont.hex'].map(name => cache.match(key(name)).catch(() => null)));
+            if (sheet && page) {
+                await install(new Uint8Array(await sheet.arrayBuffer()), new Uint8Array(await page.arrayBuffer()), unicode ? new Uint8Array(await unicode.arrayBuffer()) : null);
+                return;
+            }
+        }
+        const manifestResponse = await fetch('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', { credentials: 'omit', signal: AbortSignal.timeout?.(30000) });
+        if (!manifestResponse.ok) throw Error(`Minecraft version manifest: ${manifestResponse.status}`);
+        const manifest = await manifestResponse.json();
+        // A known release keeps mobile downloads bounded and its bitmap layout stable.
+        const entry = manifest.versions.find(version => version.id === javaFontVersion);
+        if (!entry) throw Error(`Minecraft ${javaFontVersion} metadata unavailable`);
+        const version = await (await cachedFetch(entry.url)).json();
+        const client = version.downloads?.client;
+        if (!client || !Number.isSafeInteger(client.size) || client.size < 1 || !/^[a-f0-9]{40}$/.test(client.sha1) || !/^https:\/\//.test(client.url))
+            throw Error('Invalid Minecraft client metadata');
+        if (client.size > 150 * 1024 * 1024)
+            throw Error('Client download exceeds limit');
+        const response = await fetch(client.url, { credentials: 'omit', signal: AbortSignal.timeout?.(120000) });
+        if (!response.ok) throw Error(`Minecraft client download: ${response.status}`);
+        const data = new Uint8Array(await response.arrayBuffer());
+        if (data.length !== client.size) throw Error('Minecraft client download size mismatch');
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', data)), byte =>
+            byte.toString(16).padStart(2, '0')).join('');
+        if (digest !== client.sha1)
+            throw Error('Client download checksum mismatch');
+        const zip = zipReader(data);
+        const providers = await bitmapProviders(zip);
+        if (!providers.length) throw Error('Minecraft bitmap font definitions unavailable');
+        const sheet = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+        const page0 = Object.assign(document.createElement('canvas'), { width: 128, height: 128 });
+        const sheetContext = sheet.getContext('2d'), pageContext = page0.getContext('2d');
+        const cells = bedrockSheetIndex();
+        const placed = new Set(), placedPage = new Set();
+        let glyphs = 0;
+        for (const provider of providers) {
+            if (provider.type !== 'bitmap' || !Array.isArray(provider.chars) || (provider.height || 8) !== 8 ||
+                !/^minecraft:font\/[^/]+\.png$/.test(provider.file))
+                continue;
+            const name = `assets/minecraft/textures/${provider.file.slice('minecraft:'.length)}`;
+            if (!zip.names.includes(name))
+                continue;
+            const bitmap = await createImageBitmap(new Blob([await zip.read(name)], { type: 'image/png' }));
+            const rows = provider.chars.map(row => Array.from(row));
+            const columns = rows[0]?.length || 0;
+            if (!columns || rows.some(row => row.length !== columns) || bitmap.width / columns !== 8 || bitmap.height / rows.length !== 8) {
+                bitmap.close();
                 continue;
             }
+            for (let r = 0; r < rows.length; ++r)
+                for (let c = 0; c < columns; ++c) {
+                    const char = rows[r][c];
+                    if (char === '\0' || char === ' ') continue;
+                    const cell = cells.get(char);
+                    if (cell !== undefined && !placed.has(cell)) {
+                        sheetContext.drawImage(bitmap, c * 8, r * 8, 8, 8, (cell % 16) * 8, Math.floor(cell / 16) * 8, 8, 8);
+                        placed.add(cell);
+                        ++glyphs;
+                    }
+                    const code = char.codePointAt(0);
+                    if (code < 256 && !placedPage.has(code)) {
+                        pageContext.drawImage(bitmap, c * 8, r * 8, 8, 8, (code % 16) * 8, Math.floor(code / 16) * 8, 8, 8);
+                        placedPage.add(code);
+                    }
+                }
+            bitmap.close();
         }
-        const slot = code >= 32 && code <= 126 ? code : slots?.get(String.fromCodePoint(code));
-        if (slot === undefined)
-            return null;
-        const page = pages[Math.floor(slot / cellsPerPage)];
-        if (!page)
-            return null;
-        const cell = slot % cellsPerPage;
-        entries.push({ page, cell, color, bold, italic, obfuscated, advance: page.advances[cell] + Number(bold) });
-    }
-    return { entries, style: { color, bold, italic, obfuscated } };
-}
-function bitmapRunWidth(run, scale) {
-    let width = 0;
-    for (const { advance } of run.entries)
-        width = Math.fround(width + advance);
-    return Math.fround(width * Math.fround(scale));
-}
-module.measureUiText = (text, scale, font) => {
-    const bitmap = bitmapRun(text, font);
-    if (bitmap)
-        return Math.ceil(bitmapRunWidth(bitmap, scale));
-    ctx.font = `${(font === 1 ? 10 : 8) * scale}px ${fontFamily(font)}`;
-    return ctx.measureText(text).width;
-};
-
-function rgbComponents(color) {
-    const [red = 1, green = 1, blue = 1] = Array.isArray(color) ? color : [];
-    return [red, green, blue];
-}
-
-function rgb(color) {
-    return rgbComponents(color).map(x => Math.round(Math.max(0, Math.min(1, x)) * 255));
-}
-
-function modulateRgb(source, output, [red, green, blue], grayscale = false) {
-    for (let i = 0; i < source.length; i += 4) {
-        const r = source[i] * red;
-        const g = source[i + 1] * green;
-        const b = source[i + 2] * blue;
-        if (grayscale) {
-            const luminance = 0.30 * r + 0.59 * g + 0.11 * b;
-            output[i] = output[i + 1] = output[i + 2] = luminance;
-        } else {
-            output[i] = r;
-            output[i + 1] = g;
-            output[i + 2] = b;
+        if (glyphs < 94 || Array.from({ length: 94 }, (_, i) => cells.get(String.fromCharCode(i + 33))).some(cell => !placed.has(cell)))
+            throw Error('Incomplete Minecraft ASCII glyph sheet');
+        const sheetBytes = await pngBytes(sheet), pageBytes = await pngBytes(page0);
+        let unicode = null;
+        // Newer Java releases provide the original Unicode glyph data as a nested ZIP.
+        const unicodeName = zip.names.find(name => /(?:^|\/)unifont_all_no_pua[^/]*\.zip$/i.test(name));
+        if (unicodeName) {
+            try {
+                const unicodeZip = zipReader(await zip.read(unicodeName));
+                const hex = unicodeZip.names.find(name => /\.hex$/i.test(name));
+                if (hex) unicode = await unicodeZip.read(hex);
+            } catch (error) { console.warn('Optional Minecraft Unicode font:', error); }
         }
-        output[i + 3] = source[i + 3];
-    }
-}
-
-function bitmapAtlas(font, color) {
-    const components = rgbComponents(color);
-    if (components.every(channel => channel === 1))
-        return font.atlas;
-
-    if (!font.tint) {
-        const surface = document.createElement('canvas');
-        surface.width = font.atlas.width;
-        surface.height = font.atlas.height;
-        const context = surface.getContext('2d');
-        font.tint = { surface, context, pixels: context.createImageData(surface.width, surface.height) };
-    }
-    const tint = font.tint;
-    const key = components.join(',');
-    if (tint.key !== key) {
-        modulateRgb(font.rgba, tint.pixels.data, components);
-        tint.context.putImageData(tint.pixels, 0, 0);
-        tint.key = key;
-    }
-    return tint.surface;
-}
-
-function bitmapVariant(line, run, inheritedObfuscation) {
-    if (!run.entries.some(glyph => glyph.obfuscated))
-        return null;
-    bitmapFont.variants ??= new Map();
-    const cache = bitmapFont.variants;
-    const key = (inheritedObfuscation ? '1' : '0') + line;
-    let variants = cache.get(key);
-    if (!variants) {
-        bitmapFont.candidates ??= bitmapCandidates(bitmapFont);
-        const choices = run.entries.map(({ page, cell, obfuscated }) =>
-            obfuscated ? bitmapFont.candidates.get(page.advances[cell]) : undefined);
-        const count = choices.some(cells => cells?.length > 1) ? bitmapVariantCount : 1;
-        variants = Array.from({ length: count }, () =>
-            choices.map(cells => cells?.[Math.floor(Math.random() * cells.length)]));
-        if (cache.size >= 64)
-            cache.delete(cache.keys().next().value);
-        cache.set(key, variants);
-    }
-    bitmapAnimating ||= variants.length > 1;
-    return variants[bitmapFrame % variants.length];
-}
-
-function drawBitmapGlyph(glyph, replacement, baseColor, x, y, scale) {
-    const { page, cell } = replacement ?? glyph;
-    const { color, italic, bold } = glyph;
-    if (cell === 32 && page === bitmapFont.pages[0])
-        return;
-    const { cellWidth, cellHeight, glyphHeight, yOffset } = page;
-    const atlas = bitmapAtlas(page, color ?? baseColor);
-    const sx = (cell % 16) * cellWidth, sy = Math.floor(cell / 16) * cellHeight;
-    const dy = y + yOffset * scale;
-    if (italic) {
-        ctx.save();
-        const shear = -2 / glyphHeight;
-        // The native quad shifts its top one unit right and its bottom one unit left.
-        ctx.transform(1, 0, shear, 1, scale - shear * dy, 0);
-    }
-    try {
-        ctx.drawImage(atlas, sx, sy, cellWidth, cellHeight, x, dy, 8 * scale, glyphHeight * scale);
-        if (bold)
-            ctx.drawImage(atlas, sx, sy, cellWidth, cellHeight, x + scale, dy, 8 * scale, glyphHeight * scale);
-    } finally {
-        if (italic)
-            ctx.restore();
-    }
-}
-
-function text(node) {
-    const p = node.properties, [x, y, w, h] = node.bounds;
-    const font = node.font ??
-        (/ten/i.test(p.font_type) ? 1 : /seven/i.test(p.font_type) ? 2 : /five/i.test(p.font_type) ? 3 : 0);
-    const scale = (p.font_scale_factor ?? 1) * ({ small: .5, large: 2, extra_large: 4 }[p.font_size] || 1);
-    if (!(scale > 0))
-        return;
-    const lh = (font === 0 ? 10 : font === 1 ? 11 : 9) * scale;
-    const lines = node.lines?.length ? node.lines : String(node.text || '').split('\n');
-    const padding = p.line_padding ?? 0;
-    const textHeight = lh * lines.length + padding * (lines.length - 1);
-    let top = y;
-    if (p.text_vertical_alignment === 'center')
-        top += (h - textHeight) / 2;
-    else if (p.text_vertical_alignment === 'bottom')
-        top += h - textHeight;
-    ctx.font = `${(font === 1 ? 10 : 8) * scale}px ${fontFamily(font)}`;
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = `rgb(${rgb(p.color).join(',')})`;
-    let bitmapStyle;
-    for (let i = 0; i < lines.length; ++i) {
-        const line = lines[i];
-        const lineTop = top + i * (lh + padding);
-        const bitmap = bitmapRun(line, font, bitmapStyle);
-        const width = bitmap ? bitmapRunWidth(bitmap, scale) : ctx.measureText(line).width;
-        let left = x;
-        if (p.text_alignment === 'center')
-            left += (w - width) / 2;
-        else if (p.text_alignment === 'right')
-            left += w - width;
-        if (bitmap) {
-            const variant = bitmapVariant(line, bitmap, bitmapStyle?.obfuscated);
-            bitmapStyle = bitmap.style;
-            for (const [index, glyph] of bitmap.entries.entries()) {
-                drawBitmapGlyph(glyph, variant?.[index], p.color, left, lineTop, scale);
-                left += glyph.advance * scale;
-            }
+        await install(sheetBytes, pageBytes, unicode);
+        if (cache) {
+            await Promise.all([['default8.png', sheetBytes], ['glyph_00.png', pageBytes], ['unifont.hex', unicode]].filter(([, bytes]) => bytes)
+                .map(([name, bytes]) => cache.put(key(name), new Response(bytes)).catch(() => {})));
         }
-        else {
-            if (p.shadow) {
-                ctx.fillStyle = '#222';
-                ctx.fillText(line, left + scale, lineTop + scale);
-                ctx.fillStyle = `rgb(${rgb(p.color).join(',')})`;
-            }
-            ctx.fillText(line, left, lineTop);
-        }
-    }
-}
-const tintSurface = document.createElement('canvas');
-const tintCtx = tintSurface.getContext('2d', { willReadFrequently: true });
-let tintedSprite, spriteTintKey;
-const sampleSurface = document.createElement('canvas');
-
-function spriteAtlas(image, properties) {
-    const color = rgbComponents(properties.color);
-    const grayscale = !!properties.grayscale;
-    if (color.every(channel => channel === 1) && !grayscale)
-        return image;
-
-    const key = `${color.join(',')},${grayscale}`;
-    if (tintedSprite !== image || spriteTintKey !== key) {
-        tintSurface.width = image.width;
-        tintSurface.height = image.height;
-        tintCtx.drawImage(image, 0, 0);
-        const pixels = tintCtx.getImageData(0, 0, image.width, image.height);
-        modulateRgb(pixels.data, pixels.data, color, grayscale);
-        tintCtx.putImageData(pixels, 0, 0);
-        tintedSprite = image;
-        spriteTintKey = key;
-    }
-    return tintSurface;
+    })().catch(error => {
+        fontFallbackTask = undefined;
+        throw error;
+    });
+    return fontFallbackTask;
 }
 
 function fitCanvas() {
-    const scale = Math.min(stage.clientWidth / surface.width, stage.clientHeight / surface.height);
-    if (!(scale > 0))
-        return;
-    for (const target of [surface, canvas]) {
-        target.style.width = `${Math.floor(surface.width * scale)}px`;
-        target.style.height = `${Math.floor(surface.height * scale)}px`;
+    // A resize triggers a new raster pass at the physical display size, never a second resample.
+    dirty = true;
+}
+
+function sizeCanvas(raster) {
+    for (const target of [surface]) {
+        target.style.width = `${raster.cssWidth}px`;
+        target.style.height = `${raster.cssHeight}px`;
     }
 }
 
 function setRenderer(name, detail) {
     stage.dataset.renderer = name;
-    $('renderer').textContent = detail;
-    $('renderer').title = detail;
-}
-
-function present(width, height) {
-    if (!conduitAvailable) {
-        setRenderer('software', 'Canvas fallback · jsonui layout');
-        return;
-    }
-    try {
-        pendingPixels = ctx.getImageData(0, 0, width, height).data;
-        if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
-        }
-        if (!call('present', 'number', ['number', 'number'], [width, height])) {
-            if (++rendererFailures >= 3)
-                conduitAvailable = false;
-            else
-                dirty = true;
-            setRenderer('software', 'Canvas fallback · Conduit unavailable');
-            return;
-        }
-        rendererFailures = 0;
-        setRenderer('conduit', 'Conduit / WebGL 2 · browser rasterization');
-    } catch (error) {
-        conduitAvailable = false;
-        setRenderer('software', 'Canvas fallback · Conduit unavailable');
-        runtimeError = error.message;
-        console.warn('Conduit presentation failed:', error);
-    } finally {
-        pendingPixels = null;
-    }
+    setText('renderer', detail);
+    if ($('renderer').title !== detail) $('renderer').title = detail;
 }
 
 function placeholder(node, label) {
@@ -1105,85 +903,48 @@ function placeholder(node, label) {
     return true;
 }
 
-function paint(scene, width, height, guiScale) {
-    bitmapAnimating = false;
-    if (surface.width !== width || surface.height !== height) {
-        surface.width = width;
-        surface.height = height;
+function paint(scene, width, height, raster) {
+    if (stage.clientWidth < 2 || stage.clientHeight < 2) return;
+    virtualWidth = width;
+    virtualHeight = height;
+    if (surface.width !== raster.width || surface.height !== raster.height) {
+        surface.width = raster.width;
+        surface.height = raster.height;
     }
-    fitCanvas();
-    ctx.setTransform(guiScale, 0, 0, guiScale, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = '#23262d';
-    ctx.fillRect(0, 0, width / guiScale, height / guiScale);
-    ctx.imageSmoothingEnabled = false;
-    let drawn = 0;
-    let placeholders = 0;
+    sizeCanvas(raster);
+    stage.dataset.pixelPerfect = $('pixel-perfect').checked ? 'true' : 'false';
     let loading = 0;
-    const presentedSprites = [];
     for (const node of scene.draws) {
-        if (node.kind === 'image' && !node.file && !node.archive_texture && node.texture_provider === undefined)
+        if (node.kind === 'image' && node.texture && !node.file) {
             void missingTexture(node.texture);
-        const [cx, cy, cw, ch] = node.clip;
-        const [, , w, h] = node.bounds;
-        if (cw <= 0 || ch <= 0 || w <= 0 || h <= 0 || node.alpha <= 0)
-            continue;
-        const p = node.properties;
-        ctx.save();
-        try {
-            ctx.beginPath();
-            ctx.rect(cx, cy, cw, ch);
-            ctx.clip();
-            ctx.globalAlpha = Math.max(0, Math.min(1, node.alpha * (Array.isArray(p.color) ? p.color[3] ?? 1 : 1)));
-            if (node.kind === 'label') {
-                text(node);
-                if (node.text || node.lines?.some(Boolean))
-                    ++drawn;
-                else if (placeholder(node, 'Empty text'))
-                    ++placeholders;
-            } else if (node.kind === 'image') {
-                const path = node.file || node.archive_texture;
-                const archived = !node.file && !!node.archive_texture;
-                const provider = node.texture_provider ?? 'InUserPackage';
-                if (!path) {
-                    if (placeholder(node, node.texture || 'Unbound texture'))
-                        ++placeholders;
-                    continue;
-                }
-                const key = imageKey(path, archived, provider);
-                if (!bitmapCache.has(key)) {
-                    void image(path, archived, provider);
-                    ++loading;
-                    continue;
-                }
-                const img = bitmapCache.get(key);
-                if (!img) {
-                    if (placeholder(node, 'Image unavailable'))
-                        ++placeholders;
-                    continue;
-                }
-                ctx.imageSmoothingEnabled = !!p.bilinear;
-                const source = spriteAtlas(img, p);
-                const quads = node.quads || [];
-                for (const q of quads) {
-                    drawSpriteQuad(ctx, source, q, sampleSurface);
-                    ++drawn;
-                }
-                if (scene.waiting_for_sprite && quads.length)
-                    presentedSprites.push(node.control_index);
-            } else if (placeholder(node, p.renderer || p.renderer_name || node.kind)) {
-                ++placeholders;
-            }
-        } finally {
-            ctx.restore();
+            if (pending.has(`remote:${node.texture}`)) ++loading;
         }
     }
-    present(width, height);
-    if (presentedSprites.length && call('sprites_rendered', 'number', [ 'number', 'string' ],
-                                        [ scene.revision, JSON.stringify(presentedSprites) ]))
-        dirty = true;
-    const count = `${scene.control_count ?? 0} controls · ${drawn} draws`;
-    $('draw-count').textContent = placeholders ? `${count} · ${placeholders} guides` : count;
+    // The engine rasterizes the frame (sprites, nine-slices, Bedrock text, carets) into WASM memory.
+    const ptr = call('render', 'number', ['number', 'number', 'number', 'number', 'number'],
+        [raster.width, raster.height, raster.scale, performance.now() / 1000, $('guides').checked ? 1 : 0]);
+    if (!ptr)
+        fail();
+    const size = raster.width * raster.height * 4;
+    const pixels = readFrame(ptr, size, false); // consumed synchronously before another WASM call
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.putImageData(new ImageData(pixels, raster.width, raster.height), 0, 0);
+    let placeholders = 0;
+    if ($('guides').checked) {
+        ctx.setTransform(raster.scale, 0, 0, raster.scale, 0, 0);
+        for (const node of scene.draws)
+            if ((node.kind === 'image' && !node.file) || node.kind === 'custom')
+                if (placeholder(node, node.kind === 'custom' ? (node.properties.renderer || 'custom') : (node.texture || 'Unbound texture')))
+                    ++placeholders;
+    }
+    const stats = JSON.parse(call('render_stats', 'string') || '{}');
+    const drawn = (stats.images || 0) + (stats.labels || 0);
+    setRenderer('software', 'jsonui CPU rasterizer · WebAssembly');
+    const count = `${scene.control_count ?? 0} controls · ${drawn} draws · ${stats.glyphs || 0} glyphs`;
+    setText('draw-count', placeholders ? `${count} · ${placeholders} guides` : count);
+    setText('font-state', fontDescription);
+    if ($('font-state').title !== fontDescription) $('font-state').title = fontDescription;
     const empty = $('empty');
     empty.hidden = drawn > 0 || placeholders > 0;
     if (!empty.hidden) {
@@ -1197,48 +958,37 @@ function tick(now) {
     requestAnimationFrame(tick);
     const dt = lastTime ? Math.min(.25, (now - lastTime) / 1000) : 0;
     lastTime = now;
-    if (playing)
-        bitmapFrame = (bitmapFrame + 1) % bitmapVariantCount;
-    if (!selected || busy)
+    if (engineStopped || !selected || busy || stage.clientWidth < 2 || stage.clientHeight < 2 || document.hidden)
         return;
-    if (!dirty && (!playing || (!frame?.animating && !bitmapAnimating)))
+    const dpr = window.devicePixelRatio || 1;
+    if (dpr !== lastDpr) { lastDpr = dpr; dirty = true; }
+    if (editingNow && now - lastBlink > 250) {
+        lastBlink = now;
+        dirty = true;
+    }
+    if (!dirty && (!playing || !frame?.animating))
         return;
-    const repaint = !dirty && !frame?.animating;
     dirty = false;
     try {
         const width = Math.floor(Math.max(64, Math.min(4096, Number($('width').value) || 960)));
         const height = Math.floor(Math.max(64, Math.min(4096, Number($('height').value) || 540)));
         const scale = Number($('scale').value) || 1;
-        if (repaint) {
-            paint(frame, width, height, scale);
-            return;
-        }
-        const raw = call('frame', 'string', ['number', 'number', 'number', 'number'],
-                         [width / scale, height / scale, playing ? dt : 0, scale]);
+        const raster = previewRaster(width, height, stage.clientWidth, stage.clientHeight, dpr, scale, $('pixel-perfect').checked, lowMemoryDevice ? 2048 : 4096);
+        call('set_scale', null, ['number'], [raster.scale]);
+        const raw = call('frame_compact', 'string', ['number', 'number', 'number'], [width / scale, height / scale, playing ? dt : 0]);
         if (!raw)
             fail();
         frame = JSON.parse(raw);
-        const clipLines = frame.clip_events.map(event =>
-            `${event.name} ${event.path} clipped = ${event.clipped}`);
-        if (frame.clip_events_dropped)
-            clipLines.push(`${frame.clip_events_dropped} clip events dropped`);
-        recordEvents(clipLines);
-        paint(frame, width, height, scale);
+        paint(frame, width, height, raster);
+        runtimeError = '';
+        stage.dataset.renderState = 'ok';
         updateDiagnostics();
     } catch (error) {
         runtimeError = error.message;
+        stage.dataset.renderState = 'error';
         updateDiagnostics();
         console.error(error);
     }
-}
-
-function recordEvents(lines) {
-    if (!lines.length)
-        return;
-    events.push(...lines);
-    if (events.length > 60)
-        events.splice(0, events.length - 60);
-    $('events').textContent = events.join('\n');
 }
 
 function inputResult(raw) {
@@ -1247,27 +997,27 @@ function inputResult(raw) {
     const batch = JSON.parse(raw);
     if (!batch.length)
         return;
-    recordEvents(batch.map(event => {
+    for (const event of batch) {
         const change = event.property ? ` ${event.property} = ${JSON.stringify(event.value)}` : '';
-        return `${phaseNames[event.phase]} ${event.path} ${event.action || ''}${change}`;
-    }));
+        events.push(`${phaseNames[event.phase]} ${event.path} ${event.action || ''}${change}`);
+    }
+    if (events.length > 60)
+        events.splice(0, events.length - 60);
+    $('events').textContent = events.join('\n');
     dirty = true;
 }
 function point(event) {
     const rect = surface.getBoundingClientRect();
     const scale = Number($('scale').value) || 1;
-    return [(event.clientX - rect.left) * surface.width / Math.max(1, rect.width) / scale,
-        (event.clientY - rect.top) * surface.height / Math.max(1, rect.height) / scale];
+    return [(event.clientX - rect.left) * virtualWidth / Math.max(1, rect.width) / scale,
+        (event.clientY - rect.top) * virtualHeight / Math.max(1, rect.height) / scale];
 }
 const editor = $('text-input');
+const touchPointers = new Map();
 let composing = false;
-
-function setTouchInput(touch) {
-    if (call('input_mode', 'number', [ 'number' ], [ Number(touch) ]))
-        dirty = true;
-}
 function syncTextFocus() {
-    if (call('text_focus', 'number')) {
+    editingNow = !!call('text_focus', 'number');
+    if (editingNow) {
         if (document.activeElement !== editor)
             editor.focus({ preventScroll: true });
     }
@@ -1278,13 +1028,33 @@ function syncTextFocus() {
 for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercancel', 2],
     ['pointermove', 3], ['pointerleave', 4]]) {
     stage.addEventListener(name, event => {
-        if (busy || !selected)
+        if (engineStopped || busy || !selected)
             return;
-        if (phase === 0 || phase === 3)
-            setTouchInput(event.pointerType === 'touch');
         if (phase === 0) {
+            if (event.pointerType === 'touch') {
+                const [x, y] = point(event);
+                touchPointers.set(event.pointerId, { x, y, start: y, scrolling: false });
+            }
             stage.focus({ preventScroll: true });
-            stage.setPointerCapture(event.pointerId);
+            try { stage.setPointerCapture(event.pointerId); } catch { /* capture may be unavailable */ }
+        }
+        const touch = touchPointers.get(event.pointerId);
+        if (touch && phase === 3) {
+            const [, y] = point(event);
+            if (touch.scrolling || Math.abs(y - touch.start) > 5) {
+                const raw = call('pan', 'string', ['number', 'number', 'number'], [touch.x, touch.start, touch.y - y]);
+                if (raw && JSON.parse(raw).length) {
+                    if (!touch.scrolling) inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
+                    touch.scrolling = true;
+                    inputResult(raw);
+                }
+                touch.y = y;
+                if (touch.scrolling) return;
+            }
+        }
+        if (touch && (phase === 1 || phase === 2)) {
+            touchPointers.delete(event.pointerId);
+            if (touch.scrolling) return;
         }
         inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [phase, event.pointerId, ...point(event)]));
         if (phase === 0 || phase === 1)
@@ -1292,32 +1062,52 @@ for (const [name, phase] of [['pointerdown', 0], ['pointerup', 1], ['pointercanc
     });
 }
 stage.addEventListener('lostpointercapture', event => {
+    touchPointers.delete(event.pointerId);
+    if (engineStopped || !selected || busy) return;
     inputResult(call('pointer', 'string', ['number', 'number', 'number', 'number'], [2, event.pointerId, ...point(event)]));
 });
+// Edit-box commands (engine edit_key order): left, right, up, down, home, end, backspace,
+// delete, enter, select all, escape, submit.
+const editKeys = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3, Home: 4, End: 5,
+    Backspace: 6, Delete: 7, Enter: 8, Escape: 10 };
 function key(event) {
-    if (busy || !selected || event.isComposing || composing)
+    if (engineStopped || busy || !selected || event.isComposing || composing)
         return;
-    const editing = document.activeElement === editor;
-    if (editing && event.key === 'Backspace') {
-        event.preventDefault();
-        inputResult(call('key', 'string', ['number'], [7]));
+    const editing = !!call('text_focus', 'number');
+    const modifier = event.ctrlKey || event.metaKey;
+    if (editing) {
+        if (modifier && event.key.toLowerCase() === 'a') {
+            event.preventDefault();
+            inputResult(call('edit_key', 'string', ['number', 'number'], [9, 0]));
+            return;
+        }
+        if (modifier)
+            return; // copy, cut and paste arrive as clipboard events on the text proxy
+        if (event.key === 'Tab') {
+            event.preventDefault();
+            inputResult(call('key', 'string', ['number'], [event.shiftKey ? 5 : 4]));
+            syncTextFocus();
+            return;
+        }
+        const command = editKeys[event.key];
+        if (command !== undefined) {
+            event.preventDefault();
+            inputResult(call('edit_key', 'string', ['number', 'number'], [command, event.shiftKey ? 1 : 0]));
+            syncTextFocus();
+        }
         return;
     }
-    if (editing && event.key !== 'Tab' && event.key !== 'Enter')
+    // Keyboard buttons that screens bind through global/focused button_mappings.
+    const button = { Escape: 'button.menu_exit', Backspace: 'button.menu_cancel' }[event.key];
+    if (button) {
+        event.preventDefault();
+        inputResult(call('button', 'string', ['string', 'number'], [button, 1]));
         return;
-    const action = {
-        ArrowLeft : 0,
-        ArrowRight : 1,
-        ArrowUp : 2,
-        ArrowDown : 3,
-        Tab : event.shiftKey ? 5 : 4,
-        Enter : 8,
-        ' ' : 6
-    }[event.key];
+    }
+    const action = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3,
+        Tab: event.shiftKey ? 5 : 4, Enter: 6, ' ': 6 }[event.key];
     if (action !== undefined) {
         event.preventDefault();
-        if (!editing)
-            setTouchInput(false);
         inputResult(call('key', 'string', ['number'], [action]));
         syncTextFocus();
     }
@@ -1328,11 +1118,36 @@ stage.addEventListener('keydown', event => {
 });
 editor.addEventListener('keydown', key);
 function commitText() {
-    if (!editor.value || !selected || busy)
+    if (engineStopped || !editor.value || !selected || busy)
         return;
     inputResult(call('text', 'string', ['string'], [editor.value]));
     editor.value = '';
 }
+editor.addEventListener('copy', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    event.clipboardData.setData('text/plain', call('selection', 'string') || '');
+});
+editor.addEventListener('cut', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    const text = call('selection', 'string') || '';
+    event.clipboardData.setData('text/plain', text);
+    if (text) inputResult(call('edit_key', 'string', ['number', 'number'], [6, 0]));
+});
+editor.addEventListener('paste', event => {
+    if (engineStopped || !selected || busy) return;
+    event.preventDefault();
+    const text = event.clipboardData.getData('text/plain');
+    if (text) inputResult(call('text', 'string', ['string'], [text]));
+});
+editor.addEventListener('blur', event => {
+    // Clicking outside the preview ends text entry, as clicking elsewhere does in the game.
+    if (engineStopped || !selected || busy || !editingNow) return;
+    if (event.relatedTarget && stage.contains(event.relatedTarget)) return;
+    inputResult(call('edit_deselect', 'string'));
+    editingNow = false;
+});
 editor.addEventListener('compositionstart', () => {
     composing = true;
 });
@@ -1341,16 +1156,22 @@ editor.addEventListener('compositionend', () => {
     commitText();
 });
 editor.addEventListener('input', event => {
-    if (!event.isComposing && !composing)
-        commitText();
+    if (!event.isComposing && !composing) commitText();
+});
+// Mobile keyboards often emit beforeinput rather than physical keydown.
+editor.addEventListener('beforeinput', event => {
+    if (event.inputType === 'deleteContentBackward' && !editor.value && !engineStopped && selected && !busy) {
+        event.preventDefault();
+        inputResult(call('edit_key', 'string', ['number', 'number'], [6, 0]));
+    }
 });
 stage.addEventListener('wheel', event => {
-    if (busy || !selected)
+    if (engineStopped || busy || !selected)
         return;
     event.preventDefault();
-    setTouchInput(false);
-    inputResult(call('scroll', 'string', ['number', 'number', 'number', 'number'],
-        [...point(event), event.deltaX / 10, event.deltaY / 10]));
+    // One wheel notch scrolls the view by its scroll_speed (GUI units).
+    const notches = event.deltaMode === 1 ? event.deltaY / 3 : event.deltaMode === 2 ? event.deltaY * 3 : event.deltaY / 100;
+    inputResult(call('scroll', 'string', ['number', 'number', 'number'], [...point(event), notches]));
 }, { passive: false });
 async function run(task) {
     if (busy)
@@ -1403,11 +1224,27 @@ const starter = {
 };
 
 $('asset-retry').onclick = () => {
-    fontTask = undefined;
+    assetDiagnostics = [];
     remoteFailures.clear();
     invalidate();
     void prepareAssets();
+    void downloadVanilla().catch(error => { packDiagnostics.push(error.message); updateDiagnostics(); });
 };
+$('font-files').onchange = event => run(async () => {
+    for (const file of event.target.files) {
+        if (!validRelative(file.name) || file.name.includes('/') || !/\.(ttf|otf|png|json|fontdata|dat)$/i.test(file.name))
+            continue;
+        if (file.size > 32 * 1024 * 1024)
+            throw Error(`Font ${file.name} exceeds 32 MiB`);
+        // Smooth MSDF pages live under font/smooth/ in the vanilla pack.
+        const folder = /^smooth_[0-9a-f]{2}\.|^remapping\.dat$/i.test(file.name) ? 'font/smooth' : 'font';
+        const relative = `${folder}/${file.name}`;
+        write(`/custom/${fontResourcePath(relative) || relative}`, new Uint8Array(await file.arrayBuffer()));
+    }
+    loadFonts();
+    assetStatus(fontDescription);
+    event.target.value = '';
+});
 $('texture-files').onchange = event => run(async () => {
     await addTextures(event.target.files);
     event.target.value = '';
@@ -1429,7 +1266,7 @@ for (const button of document.querySelectorAll('[data-explorer]')) {
 }
 
 $('vanilla').onclick = () => run(downloadVanilla);
-$('fonts').onclick = () => run(downloadFonts);
+$('fonts').onclick = () => run(async () => { await prepareAssets(); });
 $('folder').onchange = event => run(async () => {
     await openFolder(event.target.files);
     event.target.value = '';
@@ -1457,7 +1294,7 @@ $('open-json').onchange = event => run(async () => {
     }
     event.target.value = '';
 });
-$('save').onclick = () => {
+function saveDocument() {
     const url = URL.createObjectURL(new Blob([sourceEditor.value], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
@@ -1465,23 +1302,43 @@ $('save').onclick = () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     sourceDirty = false;
-};
+}
+$('save').onclick = saveDocument;
+// Capture before Monaco, the textarea, or the browser's native Save Page action.
+window.addEventListener('keydown', event => {
+    if (!isSaveShortcut(event) || !$('source-editor').contains(event.target)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) saveDocument();
+}, true);
 $('search').oninput = filter;
-$('controls').onchange = event => {
+$('controls').onchange = () => {
+    $('open-template').disabled = $('insert-template').disabled = !$('controls').value;
+};
+$('open-template').onclick = () => {
     if (!busy && confirmReplace()) {
-        try {
-            openDefinition(event.target.value);
-        } catch (error) {
+        try { openDefinition($('controls').value); }
+        catch (error) {
             compileError = error.message;
             setCompileState(error.message, 'error');
             updateDiagnostics();
         }
-    } else {
-        event.target.value = selected;
     }
 };
-$('entry').onchange = event => compileDocument(event.target.value);
-$('compile').onclick = () => { if (!busy) compileDocument(); };
+$('controls').ondblclick = () => $('open-template').click();
+$('insert-template').onclick = () => {
+    const name = $('controls').value;
+    if (name) sourceEditor.insert(JSON.stringify(`control@${name}`) + ': {}');
+};
+$('file-search').oninput = filterUiFiles;
+$('ui-files').onchange = () => $('open-ui-file').disabled = !$('ui-files').value;
+$('open-ui-file').onclick = openUiFile;
+$('ui-files').ondblclick = openUiFile;
+$('pixel-perfect').onchange = () => { dirty = true; };
+$('fragment-scope').onchange = () => { if (!busy) compileDocument(''); };
+$('host-profile').onchange = () => { if (!busy) apply(); };
+$('entry').onchange = event => { manuallySelected = event.target.value; compileDocument(manuallySelected); };
+$('compile').onclick = () => { if (!busy && compileDocument() && matchMedia('(max-width: 790px)').matches) showPanel('preview'); };
 $('live').onchange = scheduleCompile;
 $('source').addEventListener('keydown', event => {
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -1518,28 +1375,104 @@ for (const button of document.querySelectorAll('[data-tab]')) {
         }
     };
 }
-for (const button of document.querySelectorAll('[data-panel]')) {
-    if (button.tagName === 'BUTTON')
-        button.onclick = () => $('workspace').dataset.panel = button.dataset.panel;
+function showPanel(panel) {
+    $('workspace').dataset.panel = panel;
+    for (const button of document.querySelectorAll('button[data-panel]'))
+        button.setAttribute('aria-pressed', String(button.dataset.panel === panel));
+    fitCanvas();
 }
-new ResizeObserver(fitCanvas).observe(stage);
-canvas.addEventListener('webglcontextlost', event => {
-    event.preventDefault();
-    conduitAvailable = false;
-    setRenderer('software', 'Canvas fallback · WebGL context lost');
+for (const button of document.querySelectorAll('button[data-panel]'))
+    button.onclick = () => showPanel(button.dataset.panel);
+const presets = { desktop: [960, 540, 2, 'desktop'], phone: [1280, 720, 3, 'pocket'], portrait: [720, 1280, 2, 'pocket'], tablet: [1024, 768, 2, 'pocket'] };
+function setDevice(name, refresh = true) {
+    if (!presets[name]) return;
+    const [w, h, scale, profile] = presets[name];
+    $('width').value = w; $('height').value = h; $('scale').value = scale;
+    $('host-profile').value = profile;
+    if (refresh && !busy && selected) apply();
     dirty = true;
-});
-roots = ['/custom', '/vanilla', '/demo'];
-try {
-    fs.mkdirTree('/custom');
-    fs.mkdirTree('/vanilla');
-    load();
-    setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
-    void prepareAssets();
-} catch (error) {
-    status('Could not initialize the editor');
-    compileError = error.message;
-    setCompileState(error.message, 'error');
-    updateDiagnostics();
 }
+$('device').onchange = () => setDevice($('device').value);
+if (touchDevice) { const preset = innerHeight > innerWidth ? 'portrait' : 'phone'; $('device').value = preset; setDevice(preset, false); }
+for (const id of ['width', 'height', 'scale']) $(id).addEventListener('input', () => { $('device').value = 'custom'; });
+// The visual viewport shrinks around mobile keyboards; keep the editor and footer in view.
+function resizeViewport() {
+    if (window.visualViewport && touchDevice) document.documentElement.style.setProperty('--visual-height', `${Math.round(window.visualViewport.height)}px`);
+    fitCanvas();
+}
+window.visualViewport?.addEventListener('resize', resizeViewport);
+resizeViewport();
+document.addEventListener('visibilitychange', fitCanvas);
+new ResizeObserver(fitCanvas).observe(stage);
+window.addEventListener('resize', fitCanvas);
+roots = ['/custom', '/vanilla', '/javafont', '/demo'];
+// Source editing is independent of the WASM module and optional assets. Seed the
+// document before awaiting anything that might fail (including the module import).
+setAssetControls(false);
+setDocument(JSON.stringify(starter, null, 4), 'untitled.json', 'preview.main');
+async function startEngine() {
+    try {
+        const { default: createModule } = await import('./jsonui-preview.js');
+        module = await createModule({ printErr: console.warn });
+        bridge = createWasmBridge(module, stopEngine);
+        readFrame = createFrameReader(module);
+        fs = module.FS;
+        if (!fs || typeof fs.mkdirTree !== 'function' || typeof fs.writeFile !== 'function')
+            throw Error('WebAssembly filesystem export missing; rebuild the preview.');
+        fs.mkdirTree('/custom');
+        fs.mkdirTree('/vanilla');
+        fs.mkdirTree('/javafont');
+        engineStopped = false;
+        engineStarting = false;
+        load();
+        if (engineStopped) return;
+        setAssetControls(true);
+    } catch (error) {
+        if (engineStarting || !engineStopped) stopEngine(error);
+        return;
+    }
+    // Optional packs/fonts must not stop an otherwise working editor.
+    void prepareAssets();
+    void downloadVanilla().catch(error => {
+        if (engineStopped) return;
+        packDiagnostics.push(`Vanilla UI unavailable: ${error.message}. Import a UI ZIP to work offline.`);
+        updateDiagnostics();
+        status('Standalone editor · import UI ZIP or retry vanilla');
+    });
+}
+// Read-only hook for automated tests and debugging: the latest laid-out frame.
+globalThis.jsonuiPreviewFrame = () => {
+    if (!frame || engineStopped || busy) return frame;
+    const scale = Number($('scale').value) || 1;
+    const raw = call('frame', 'string', ['number', 'number', 'number'], [virtualWidth / scale, virtualHeight / scale, 0]);
+    return raw ? JSON.parse(raw) : frame;
+};
+void startEngine();
 requestAnimationFrame(tick);
+
+if (nativeEditor) {
+    $('editor-engine').textContent = 'Touch editor';
+} else void createMonacoEditor({
+    element: $('source-editor'),
+    value: () => sourceEditor.value,
+    cursor: $('cursor-position'),
+    onChange: () => {
+        sourceDirty = true;
+        scheduleCompile();
+    },
+    onRun: () => {
+        if (!busy)
+            compileDocument();
+    },
+    textures: () => textureNames,
+    definitions: () => definitions,
+    fonts: () => fontFaces,
+    scope: () => $('fragment-scope').value,
+    bindings: () => $('bindings').value
+}).then(next => {
+    sourceEditor = next;
+    $('editor-engine').textContent = 'Monaco';
+}).catch(error => {
+    $('editor-engine').textContent = 'Basic editor';
+    console.warn('Monaco unavailable; using the built-in editor', error);
+});

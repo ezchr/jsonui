@@ -1,6 +1,6 @@
 #pragma once
 #include "jsonui/animation.hpp"
-#include "jsonui/assets.hpp"
+#include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/FontKind.hpp"
 #include "jsonui/detail/JsonUi.hpp"
 #include "jsonui/detail/UiTextureMeta.hpp"
@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,18 +18,18 @@
 #include <unordered_set>
 #include <vector>
 
+namespace jsonui {
+class font_system;
+}
+
 namespace jsonui::engine {
 struct FactoryItem {
     std::string id;
     Vars vars;
-    std::string collection;
+    std::string collection{};
     int index = -1;
-    std::string identity;
+    std::string identity{};
     double age = 0;
-    // Applied to descendants of the generated control before bindings are evaluated.
-    Vars properties;
-    // Overrides the generated control's name when nonempty.
-    std::string name;
 };
 
 class UiData {
@@ -53,62 +55,24 @@ class UiData {
     }
 };
 
-struct AnchoredOffset {
-    std::array<float, 2> fractions{};
-    bool relative = true;
-};
-
 struct AnimHost {
     struct Rec {
-        struct SheetState {
-            struct TextureExtent {
-                std::string texture;
-                std::string provider;
-                std::array<int, 2> physical{};
-                std::array<float, 2> authored{};
-                bool operator==(const TextureExtent&) const = default;
-            };
-
-            std::optional<double> resetAt;
-            std::optional<double> lastUpdate;
-            std::optional<TextureExtent> extent;
-            std::optional<double> extentPresentedAt;
-            float elapsed = 0;
-            int frame = 0;
-            bool descending = false;
-        };
-
         double start = 0;
         uint64_t seen = 0;
         bool finished = false;
         std::string destroyName, transitionEvent;
-        double lastTick = 0, activation = 0, transitionUntil = 0;
+        double lastTick = 0, stepElapsed = 0, activation = 0, transitionUntil = 0;
         double stepStart = 0, stepDuration = 0;
         std::string ownerKey;
         size_t step = 0;
-        std::vector<SheetState> sheets;
         bool started = false;
-        bool needsPresentation = false;
-        std::optional<double> presentedAt;
         uint64_t playSerial = 0, resetSerial = 0, headPlaySerial = 0;
         std::string definitionSignature;
         std::unordered_map<std::string, json::Value> written;
         json::Value stepFrom, stepTo;
-
-        bool WaitingForSheetExtent() const {
-            return step < sheets.size() && sheets[step].extent && !sheets[step].extentPresentedAt;
-        }
     };
 
     double now = 0;
-
-    struct UpdateInterval {
-        double begin;
-        double end;
-    };
-
-    std::vector<UpdateInterval> pendingUpdates;
-    bool explicitUpdates = false;
     uint64_t epoch = 0;
     bool animating = false;
     std::unordered_map<std::string, Rec> recs;
@@ -116,17 +80,21 @@ struct AnimHost {
     struct BindingRec {
         json::Value value;
         std::string ownerKey;
-        uint64_t seen = 0;
+        uint64_t seen = 0, updated = 0;
         bool hasValue = false, visible = false, previousVisible = false;
-        bool readOnce = false;
-        bool delivered = false;
     };
 
     std::unordered_map<std::string, BindingRec> bindingRecs;
-    std::unordered_map<std::string, AnchoredOffset> anchoredOffsets;
-    std::unordered_map<std::string, std::array<float, 4>> imageSlices;
-    std::unordered_set<std::string> liveInstances;
-    std::unordered_set<std::string> evaluatedAnimationOwners;
+    using KeySet = std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>>;
+    // Views of the instance keys of the controls in the evaluated tree: valid while that tree lives
+    // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
+    using KeyViews =
+        std::unordered_set<detail::hashed_view, detail::hashed_view_hash, detail::hashed_view_equal>;
+    // Only selected artwork subtrees that contain authored animation tracks.
+    KeySet activeWidgetArtwork;
+    KeyViews liveInstances;
+    KeyViews evaluatedAnimationOwners;
+    std::deque<std::string> liveStorage; // keys of live controls that were not kept in the tree
     std::unordered_map<std::string, double> events;
     std::unordered_map<std::string, uint64_t> eventSerials;
     uint64_t nextEventSerial = 0;
@@ -134,8 +102,8 @@ struct AnimHost {
     bool replayNeeded = false;
     animation_notifications notifications;
     std::string rootKey;
-    std::unordered_set<std::string> destroyed;
-    std::unordered_set<std::string> destroyedSeen;
+    KeySet destroyed;
+    KeySet destroyedSeen;
 
     double TransitionRemaining(const std::string& event) const {
         const auto serial = eventSerials.find(event);
@@ -187,36 +155,15 @@ struct AnimHost {
     }
 };
 
-struct ScrollStatus {
-    bool atEnd = true;
-    bool hitBottom = false;
-    std::optional<bool> barVisible;
-    bool operator==(const ScrollStatus&) const = default;
-};
-
-struct ScrollState {
-    struct ThumbFade {
-        std::optional<int> pointer;
-        float alpha = 1.f;
-        bool hasArtwork = false;
-
-        bool active() const {
-            return hasArtwork && !pointer && alpha > 0.f;
-        }
-    };
-
-    ScrollStatus status;
-    std::optional<float> offset;
-    std::optional<ThumbFade> thumbFade;
-    float range = 0;
-    float positionedOffset = 0;
-    bool forceRequested = false;
-    bool bottomRequested = false;
-    bool elastic = false;
-};
+class EvaluationCache;
 
 struct UiServices {
     bool hostWidgetPresentation = false;
+    // A host supplies #hovered/#pressed by instance key and presents animated button/toggle artwork.
+    bool hostWidgetAnimationState = false;
+    // Bump when anything that evaluation reads without going through UiData changes (language,
+    // fonts, packs, texture metadata). An EvaluationCache starts over when it differs.
+    std::uint64_t contentGeneration = 0;
     float scrollOffset = 0;
     const std::unordered_map<std::string, float>* scrollOffsets = nullptr;
 
@@ -235,107 +182,127 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
     std::function<std::string(const std::string& key)> localize;
-    std::function<std::shared_ptr<Node>(DeferredFactory&, const Vars&)> specializedFactoryTemplate;
-    const std::unordered_map<std::string, std::size_t>* cyclerPages = nullptr;
-    const std::unordered_map<std::string, int>* wheelSelections = nullptr;
-    const std::unordered_map<std::string, ScrollState>* scrollStates = nullptr;
-    const std::unordered_map<std::string, ScrollStatus>* scrollStatus = nullptr;
-    std::function<std::optional<texture_asset>(std::string_view texture, std::string_view fileSystem)>
-        textureAsset;
+    // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
+    std::shared_ptr<const font_system> fonts;
+    float guiScale = 1;
+    // Scroll ranges from the previous layout (for jump_to_bottom_on_update) and offsets the
+    // layout itself decided this pass (written back to the widget state).
+    const std::unordered_map<std::string, float>* scrollRanges = nullptr;
+    std::unordered_map<std::string, float>* scrollWrites = nullptr;
+    // Host data is a read-only snapshot for the duration of one evaluation.
+    // Opt in when callbacks are pure; never reuse these reads between frames.
+    bool cacheHostReads = false;
+};
+
+// One host read made while instantiating a control, kept so the next evaluation can tell whether
+// the control (and everything under it) would come out the same.
+struct EvalRead {
+    enum class Kind : std::uint8_t {
+        Global,
+        CollectionValue,
+        CollectionSize,
+        CollectionIdentity,
+        Factory,
+        State,
+        Override,
+        Alpha,
+        Destroyed
+    };
+    Kind kind = Kind::Global;
+    bool found = false;
+    int index = -1;
+    std::string a, b, c;
+    json::Value value;
+    std::optional<float> number;
+    std::optional<Vars> vars;
+    std::vector<FactoryItem> items;
+};
+
+// Bookkeeping for incremental evaluation; only present when an EvaluationCache is in use.
+struct NodeMemo {
+    std::vector<EvalRead> reads;                                          // made by this control itself
+    std::vector<std::pair<std::string, std::optional<json::Value>>> vars; // $variables read in the subtree
+    std::vector<AnimHost::BindingRec*> bindingRecs;                       // binding records it owns
+    // Instantiate arguments that shape the result besides the reads.
+    const Node* node = nullptr;
+    std::shared_ptr<const json::Value> inheritedBag;
+    std::string runtimeName;
+    double age = 0;
+    float inheritedAlpha = 1;
+    int parentLayer = 0;
+    bool parentEnabled = true, parentVisible = true, artwork = false, hasRuntimeName = false;
+    // State right after instantiation; layout and widget visuals change these afterwards.
+    bool visible = true, paint = true;
+    bool reusable = true;        // false when it depends on animation, other controls or time
+    bool animationOwner = false; // visible when built, so it registered as an animation owner
+    // Own contributions to the inherited alpha and layer, so a reused subtree follows a parent fade.
+    float ownAlpha = 1;
+    int ownLayer = 0;
+    bool propagateAlpha = false;
+    bool adopted = false; // reused into the current tree
+    bool stale = false;   // set while validating against a new frame
+    std::uint32_t buildRank = 0, nextRank = 0;
+    std::size_t keyHash = 0; // fast_string_hash of the instance key
 };
 
 struct LNode {
     const Node* src = nullptr;
-    std::shared_ptr<const Node> ownedSource;
+    std::unique_ptr<NodeMemo> memo;
     std::string type;
     std::string id;
     bool visible = true, enabled = true;
     bool paint = true;
 
+    // Widget state artwork is selected after binding evaluation. Its authored tracks
+    // are activated on the same layout pass (a replay is needed only on selection changes).
+    bool widgetArtwork = false, hasArtworkAnimation = false;
     bool layoutAnimationPending = false;
     std::string instanceKey;
     double initialAnimationAge = 0;
     json::Value bag = json::Value::MakeObject();
+    // Child-bag entries are separate from private properties and shared through unchanged branches.
     std::shared_ptr<const json::Value> childBag;
-    std::shared_ptr<const Vars> descendantCreationProperties;
 
     std::vector<std::string> defaultKeys;
-    std::vector<std::string> gatedBindingTargets;
     json::Value p = json::Value::MakeObject();
-    std::optional<AnchoredOffset> anchoredOffset;
-    std::optional<std::array<float, 4>> nineSliceOverride;
     float x = 0, y = 0, w = 0, h = 0;
     float ax = 0, ay = 0;
 
     float scrollTrackTop = 0, scrollTrackHeight = 0, scrollMax = 0;
     float scrollTrackX = 0, scrollTrackWidth = 0;
-    float scrollViewportLength = 0;
     float scrollOffset = 0, scrollRange = 0;
-    bool scrollContent = false, scrollHorizontal = false;
-    bool scrollGesture = false, scrollGestureMotion = false;
-    const LNode* wheelViewport = nullptr;
-    const LNode* wheelTrack = nullptr;
-    std::optional<bool> touchScrollbar;
-    std::optional<bool> scrollbarFits;
-    std::optional<ScrollState> scrollState;
     float sliderStart = 0, sliderEnd = 0;
     std::array<float, 4> sliderThumb{};
     bool sliderVertical = false;
-    std::optional<float> sliderProgressRatio;
+    std::optional<float> progressClip;
+    bool progressVertical = false;
     int layer = 0;
     float alpha = 1.0f;
-    float localAlpha = 1.0f;
     float descendantAlpha = 1.0f;
-    bool propagateAlpha = false;
     std::string collection;
     int index = -1;
     int rawChatIndex = -1;
     std::string text;
-    FontKind font = FontKind::Bitmap;
     std::vector<std::unique_ptr<LNode>> kids;
 
     bool measured = false;
-    std::array<float, 9> measureInputs{};
+    std::array<float, 7> measureInputs{};
     bool dependsW = false, dependsH = false;
     bool fromFactory = false;
     bool needSibW = false, needSibH = false;
-    bool leadingSibW = false, leadingSibH = false;
-    bool pendingW = false, pendingH = false;
-    bool splitLongWords = false;
-    bool editableText = false;
     int textLines = 1;
     float textWidth = 0;
+    float textMeasureWrap = 0;
     std::vector<std::string> lines;
-    std::size_t cyclePage = 0, cyclePages = 0;
-    int pageIndicatorSlot = -1;
-    int wheelSlice = -1;
-    std::vector<std::string> wheelStates;
-
-    bool IsLabel() const {
-        return type == "label" || type == "label_cycler";
-    }
-
-    bool IsImage() const {
-        return type == "image" || type == "image_cycler";
-    }
-
-    bool IsGrid() const {
-        return type == "grid" || type == "grid_page_indicator";
-    }
-
-    void ApplyAlpha(float inherited) {
-        alpha = inherited * localAlpha;
-        descendantAlpha = inherited * (propagateAlpha ? localAlpha : 1.f);
-    }
 
     std::string Str(const char* key, const std::string& fallback = {}) const {
         const json::Value* v = p.Find(key);
-        return v && v->IsString() ? v->string : fallback;
+        return v && v->IsString() ? v->StringOrEmpty() : fallback;
     }
 
     double Num(const char* key, double fallback) const {
         const json::Value* v = p.Find(key);
-        return v && v->IsNumber() ? v->number : fallback;
+        return v && v->IsNumber() ? v->NumberOr() : fallback;
     }
 
     bool Bool(const char* key, bool fallback) const {
@@ -343,9 +310,9 @@ struct LNode {
         if (!v)
             return fallback;
         if (v->IsBool())
-            return v->boolean;
+            return v->BoolOr();
         if (v->IsNumber())
-            return v->number != 0;
+            return v->NumberOr() != 0;
         return fallback;
     }
 
@@ -355,6 +322,45 @@ struct LNode {
 };
 
 std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const UiServices& services,
-                                    float guiW, float guiH,
-                                    std::unordered_set<std::string>* controlDiagnostics = nullptr);
+                                    float guiW, float guiH);
+
+// Keeps the previous evaluation so the next one can reuse every control whose inputs (bindings,
+// collections, variables, widget state) did not change, instead of rebuilding the whole tree.
+class EvaluationCache {
+  public:
+    void Reset() noexcept {
+        tree_.reset();
+        root_ = nullptr;
+    }
+
+    const LNode* Tree() const noexcept {
+        return tree_.get();
+    }
+
+    // Statistics of the last evaluation.
+    std::size_t reusedControls = 0;
+    // Keep replaced trees (and with them the keys AnimHost::liveInstances views) until
+    // ReleaseRetired(), for hosts that compare live sets across evaluations.
+    bool retainRetired = false;
+
+    void ReleaseRetired() noexcept {
+        retired_.clear();
+    }
+
+  private:
+    friend const LNode* EvaluateTree(const Node&, const UiData&, const UiServices&, EvaluationCache&, float,
+                                     float);
+    std::unique_ptr<LNode> tree_;
+    std::vector<std::unique_ptr<LNode>> retired_;
+    const Node* root_ = nullptr;
+    const AnimHost* anim_ = nullptr;
+    std::uint64_t generation_ = 0, recEpoch_ = 0;
+    float guiScale_ = 0;
+    std::string rootKey_;
+};
+
+// Incremental form of EvaluateTree: the result is owned by `cache` and stays valid until the next
+// call with the same cache. Call cache.Reset() whenever the compiled tree is rebuilt.
+const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices& services,
+                          EvaluationCache& cache, float guiW, float guiH);
 }

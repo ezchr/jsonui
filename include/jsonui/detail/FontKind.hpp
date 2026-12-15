@@ -1,6 +1,5 @@
 #pragma once
 #include <cctype>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -38,27 +37,21 @@ inline constexpr float FontEm(FontKind kind) {
     return kind == FontKind::Ten ? 10.0f : 8.0f;
 }
 
-inline constexpr float DefaultLineHeight(FontKind kind) {
-    return kind == FontKind::Bitmap ? 10.0f : 9.0f;
-}
-
-inline std::optional<FontKind> FindFontKind(std::string_view type) {
-    std::string normalized;
-    for (unsigned char c : type)
-        if (c != '_' && c != ' ' && c != '-')
-            normalized += static_cast<char>(std::tolower(c));
+inline FontKind ParseFontKind(std::string_view type) {
+    char buffer[32];
+    std::size_t size = 0;
+    for (unsigned char c : type) {
+        if (c == '_' || c == ' ' || c == '-') continue;
+        if (size == sizeof(buffer)) return FontKind::Bitmap;
+        buffer[size++] = static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+    }
+    const std::string_view normalized(buffer, size);
     if (normalized == "minecraftten")
         return FontKind::Ten;
     if (normalized == "minecraftseven")
         return FontKind::Seven;
     if (normalized == "minecraftfive" || normalized == "minecraftfiveregular")
         return FontKind::Five;
-    if (normalized.empty() || normalized == "default" || normalized == "bitmap")
-        return FontKind::Bitmap;
-    return std::nullopt;
-}
-
-inline FontKind ParseFontKind(std::string_view type) {
-    return FindFontKind(type).value_or(FontKind::Bitmap);
+    return FontKind::Bitmap;
 }
 }

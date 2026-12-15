@@ -17,7 +17,7 @@ def main():
     files = []
     for path in paths:
         relative = path.removeprefix('resource_pack/')
-        if relative.startswith(('ui/', 'font/', 'textures/')) or relative in ('texts/en_US.lang', 'texts/en_GB.lang', 'texts/languages.json'):
+        if relative.startswith(('ui/', 'font/', 'fonts/', 'textures/')) or relative.startswith(('texts/en_US/font/', 'texts/en_GB/font/', 'texts/en_US/fonts/', 'texts/en_GB/fonts/')) or relative in ('texts/en_US.lang', 'texts/en_GB.lang', 'texts/languages.json'):
             files.append(relative)
     if not any(p.startswith('ui/') for p in files):
         raise SystemExit('No UI files found in Bedrock sample index')

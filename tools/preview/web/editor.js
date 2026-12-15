@@ -30,7 +30,12 @@ export function tokenize(source) {
     return tokens;
 }
 
-export function createEditor({ textarea, highlight, lines, cursor, onChange }) {
+export function createEditor({ textarea, highlight, lines, cursor, onChange, native = false }) {
+    if (native) {
+        textarea.closest('.code-editor').classList.add('native-editor');
+        highlight.hidden = true;
+        lines.hidden = true;
+    }
     function syncScroll() {
         highlight.scrollTop = textarea.scrollTop;
         highlight.scrollLeft = textarea.scrollLeft;
@@ -45,6 +50,7 @@ export function createEditor({ textarea, highlight, lines, cursor, onChange }) {
     }
 
     function updateHighlight() {
+        if (native) { updateCursor(); return; }
         const fragment = document.createDocumentFragment();
         for (const token of tokenize(textarea.value)) {
             if (!token.kind) {
@@ -74,7 +80,7 @@ export function createEditor({ textarea, highlight, lines, cursor, onChange }) {
     for (const event of ['click', 'keyup', 'select'])
         textarea.addEventListener(event, updateCursor);
     textarea.addEventListener('keydown', event => {
-        if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing)
+        if (native || event.ctrlKey || event.metaKey || event.altKey || event.isComposing)
             return;
         if (event.key === 'Tab') {
             event.preventDefault();

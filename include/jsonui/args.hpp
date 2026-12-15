@@ -10,9 +10,6 @@
 namespace jsonui {
 using value = json::Value;
 
-enum class ui_profile { classic, pocket };
-enum class input_mode { none, keyboard_mouse, touch, gamepad, gamepad_and_mouse, motion_controller };
-
 template <std::size_t N> struct fixed_string {
     char text[N]{};
 
@@ -24,6 +21,17 @@ template <std::size_t N> struct fixed_string {
     constexpr std::string_view view() const {
         return {text, N - 1};
     }
+
+    constexpr bool contains(char c) const {
+        for (std::size_t i = 0; i + 1 < N; ++i)
+            if (text[i] == c)
+                return true;
+        return false;
+    }
+
+    constexpr bool starts_with(char c) const {
+        return N > 1 && text[0] == c;
+    }
 };
 
 template <class T> struct value_traits;
@@ -32,8 +40,10 @@ template <class T> value to_value(T&& input) {
     using U = std::remove_cvref_t<T>;
     if constexpr (std::same_as<U, value>)
         return std::forward<T>(input);
-    else if constexpr (std::integral<U>)
+    else if constexpr (std::same_as<U, bool>)
         return value(input);
+    else if constexpr (std::is_integral_v<U>)
+        return value(static_cast<long long>(input));
     else if constexpr (std::is_arithmetic_v<U>)
         return value(static_cast<double>(input));
     else if constexpr (std::same_as<U, std::nullptr_t>)
@@ -50,7 +60,7 @@ struct named_arg {
 };
 
 template <fixed_string Name, class T> named_arg arg(T&& input) {
-    static_assert(Name.view().starts_with("#"), "Binding names start with #");
+    static_assert(Name.starts_with('#'), "Binding names start with #");
     return {std::string(Name.view()), to_value(std::forward<T>(input))};
 }
 

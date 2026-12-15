@@ -22,12 +22,12 @@ bool Known(float v) {
 Dim ParseDimUncached(const json::Value& v) {
     Dim dim;
     if (v.IsNumber()) {
-        dim.push_back({Term::Px, v.number, 1});
+        dim.push_back({Term::Px, v.NumberOr(), 1});
         return dim;
     }
     if (!v.IsString())
         return dim;
-    const std::string& s = v.string;
+    const std::string& s = v.StringOrEmpty();
     size_t i = 0;
     int sign = 1;
     const auto skip = [&] {
@@ -67,11 +67,9 @@ Dim ParseDimUncached(const json::Value& v) {
                 t.kind = Term::Pct;
                 if (s.compare(i, 2, "cm") == 0) {
                     t.kind = Term::PctChildrenMax;
-                    t.value = 100;
                     i += 2;
                 } else if (s.compare(i, 2, "sm") == 0) {
                     t.kind = Term::PctSibling;
-                    t.value = 100;
                     i += 2;
                 } else if (i < s.size() && s[i] == 'c') {
                     t.kind = Term::PctChildren;
@@ -100,16 +98,16 @@ Dim ParseDimUncached(const json::Value& v) {
 }
 
 Dim ParseDim(const json::Value& v) {
-    if (!v.IsString() || v.string.size() > 256)
+    if (!v.IsString() || v.StringOrEmpty().size() > 256)
         return ParseDimUncached(v);
 
     thread_local std::unordered_map<std::string, Dim> parsed;
-    if (const auto it = parsed.find(v.string); it != parsed.end())
+    if (const auto it = parsed.find(v.StringOrEmpty()); it != parsed.end())
         return it->second;
     Dim dim = ParseDimUncached(v);
     if (parsed.size() >= 4096)
         parsed.clear();
-    parsed.emplace(v.string, dim);
+    parsed.emplace(v.StringOrEmpty(), dim);
     return dim;
 }
 

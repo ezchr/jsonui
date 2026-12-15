@@ -1,0 +1,205 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "jsonui/detail/layout/WidgetVisuals.hpp"
+#include "jsonui/detail/layout/Evaluator.hpp"
+#include "jsonui/detail/layout/Dimensions.hpp"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+using namespace jsonui;
+using namespace jsonui::engine;
+using namespace jsonui::engine::layout;
+
+namespace {
+struct EmptyData final : UiData {
+    bool Global(const std::string&, json::Value&) const override { return false; }
+};
+LNode& child(LNode& parent, const char* id, const char* type) {
+    auto node = std::make_unique<LNode>();
+    node->id = id;
+    node->type = type;
+    node->instanceKey = parent.instanceKey + "/" + id;
+    auto& ref = *node;
+    parent.kids.push_back(std::move(node));
+    return ref;
+}
+bool near(float a, float b) { return std::abs(a-b) < .0001f; }
+void hover_tests() {
+    LNode button;
+    button.instanceKey = "button";
+    button.type = "button";
+    button.p.Set("default_control", json::Value("rest"));
+    button.p.Set("hover_control", json::Value("hot"));
+    button.p.Set("pressed_control", json::Value("pressed"));
+    auto& rest = child(button,"rest","image");
+    auto& hot = child(button,"hot","image");
+    auto& pressed = child(button,"pressed","image");
+    const auto update = [&](bool hovered, bool down = false) {
+        button.bag.Set("#hovered", json::Value(hovered));
+        button.bag.Set("#pressed", json::Value(down));
+        ApplyWidgetVisuals(button);
+    };
+    update(false); assert(rest.paint && !hot.paint && !pressed.paint);
+    update(true); assert(!rest.paint && hot.paint && !pressed.paint);
+    update(true,true); assert(!rest.paint && !hot.paint && pressed.paint);
+    update(false); assert(rest.paint && !hot.paint && !pressed.paint);
+}
+void authored_hover_tests(bool external, bool incremental) {
+    EmptyData data;
+    AnimHost host;
+    UiServices services;
+    services.anim = &host;
+    services.hostWidgetPresentation = external;
+    services.hostWidgetAnimationState = external;
+    Vars input;
+    services.controlProperties = [&](std::string_view key) -> const Vars* {
+        return key == "button" ? &input : nullptr;
+    };
+    Node button;
+    button.name = button.path = "button";
+    button.type = "button";
+    button.ns = "test";
+    button.props.Set("default_control", json::Value("rest"));
+    button.props.Set("hover_control", json::Value("hot"));
+    const auto add = [](Node& parent, const char* name, const char* type) -> Node& {
+        auto n = std::make_unique<Node>();
+        n->name = name; n->path = parent.path + "/" + name; n->type = type; n->ns = "test";
+        n->props.Set("size", json::Value(json::Value::Array{json::Value(100),json::Value(40)}));
+        auto& ref = *n; parent.children.push_back(std::move(n)); return ref;
+    };
+    add(button,"rest","image");
+    auto& hot = add(button,"hot","panel");
+    auto& border = add(hot,"border","image");
+    // Equivalent timings and endpoints to the supplied resource pack (no assets needed).
+    json::Value tracks;
+    std::string error;
+    assert(json::Value::Parse(R"([{"anim_type":"alpha","duration":0.45,"easing":"out_cubic","from":0,"to":1},{"anim_type":"offset","duration":0.45,"easing":"out_cubic","from":[-2,-2],"to":[0,0]}])", tracks, error));
+    border.props.Set("anims", std::move(tracks));
+    EvaluationCache cache;
+    std::unique_ptr<LNode> owned;
+    auto tick = [&](double t, bool hovered) -> const LNode& {
+        host.now = t;
+        input["#hovered"] = json::Value(hovered);
+        const LNode* result = nullptr;
+        for (int pass=0; pass<8; ++pass) {
+            if (incremental) result = EvaluateTree(button,data,services,cache,200,100);
+            else { owned = EvaluateTree(button,data,services,200,100); result = owned.get(); }
+            assert(result);
+            if (!host.replayNeeded) break;
+        }
+        assert(!host.replayNeeded);
+        return *result;
+    };
+    const auto sample = [&](double t,bool hovered,float alpha) {
+        const auto& tree=tick(t,hovered);
+        assert(tree.kids[1]->paint == hovered);
+        if (hovered) {
+            const auto& node=*tree.kids[1]->kids[0];
+            assert(near(node.alpha,alpha));
+            const auto* offset=node.Get("offset");
+            assert(offset && offset->IsArray());
+            assert(near(float(offset->ArrayOrEmpty()[0].NumberOr()), -2*(1-alpha)));
+        }
+    };
+    sample(0,false,0); assert(host.recs.empty());
+    sample(10,false,0); assert(host.recs.empty()); // no hidden playback
+    sample(11,true,0); assert(host.animating);
+    sample(11.225,true,.875f);
+    sample(11.451,true,1); assert(!host.animating);
+    sample(12,false,0); assert(host.recs.empty());
+    sample(20,true,0); // re-enter starts at authored from value
+    sample(20.225,true,.875f);
+    sample(20.3,false,0); assert(host.recs.empty());
+    sample(20.31,true,0); // rapid re-entry
+}
+void inherited_bag_tests(bool incremental) {
+    struct Host final : UiData {
+        int amount = 7;
+        bool Global(const std::string& key, json::Value& v) const override {
+            if (key != "#amount") return false;
+            v = json::Value(amount); return true;
+        }
+    } data;
+    UiServices services;
+    Node root; root.name = root.path = "root"; root.ns = "test"; root.type = "panel";
+    const auto props = [](Node& n, const char* source) {
+        std::string error;
+        assert(json::Value::Parse(source, n.props, error));
+    };
+    props(root, R"({"property_bag":{"#private":"only root"},"property_bag_for_children":{"#amount":"#amount","#shared":7,"#object":{"x":2}}})");
+    const auto add = [](Node& n, const char* name) -> Node& {
+        auto child = std::make_unique<Node>();
+        child->name = name; child->path = n.path + "/" + name; child->ns = "test"; child->type = "panel";
+        auto& ref = *child; n.children.push_back(std::move(child)); return ref;
+    };
+    auto& branch = add(root, "branch");
+    props(branch, R"({"property_bag":{"#shared":9,"#amount":null},"property_bag_for_children":{"#branch":true,"#shared":null}})");
+    auto& leaf = add(branch, "leaf"); leaf.type = "label";
+    props(leaf, R"({"text":"#amount","localize":false})");
+    auto& sibling = add(root, "sibling");
+    props(sibling, R"({"property_bag":{"#amount":42}})");
+    EvaluationCache cache;
+    std::unique_ptr<LNode> owned;
+    auto evaluate = [&]() -> const LNode& {
+        if (incremental) return *EvaluateTree(root,data,services,cache,200,100);
+        owned = EvaluateTree(root,data,services,200,100); return *owned;
+    };
+    for (int amount : {7, 7, 18, 18}) {
+        data.amount = amount;
+        const auto& tree = evaluate();
+        const auto& b = *tree.kids[0]; const auto& l = *b.kids[0]; const auto& sib = *tree.kids[1];
+        assert(b.bag.Find("#amount")->IntegerOr() == amount);
+        assert(b.bag.Find("#shared")->IntegerOr() == 9);
+        assert(l.bag.Find("#shared")->IntegerOr() == 7);
+        assert(l.bag.Find("#branch")->BoolOr());
+        assert(l.bag.Find("#object")->Find("x")->IntegerOr() == 2);
+        assert(!l.bag.Find("#private"));
+        assert(sib.bag.Find("#amount")->IntegerOr() == 42);
+        assert(!sib.bag.Find("#branch"));
+        assert(l.text == std::to_string(amount));
+    }
+}
+
+void layout_tests() {
+    EmptyData data;
+    UiServices services;
+    services.textWidth = [](const std::string& s,float scale,FontKind) {return s.size()*6.f*scale;};
+    services.lineHeight = [](float scale,FontKind) {return 9.f*scale;};
+    Evaluator evaluator(data,services);
+    LNode root;
+    root.type = "panel";
+    auto& label = child(root,"label","label");
+    label.text = "alpha beta gamma";
+    label.p.Set("size",json::Value(json::Value::Array{json::Value(120),json::Value("default")}));
+    label.p.Set("max_size",json::Value(json::Value::Array{json::Value(36),json::Value(0)}));
+    label.p.Set("anchor_from",json::Value("top_left"));
+    label.p.Set("anchor_to",json::Value("top_left"));
+    label.p.Set("offset",json::Value(json::Value::Array{json::Value(7),json::Value(11)}));
+    label.bag.Set("#offset",json::Value(json::Value::Array{json::Value(7),json::Value(11)})); // Already projected into p by ResolveProps.
+    evaluator.Measure(root,200,100,kUnknown,kUnknown,kUnknown,kUnknown,true);
+    evaluator.Place(root,0,0);
+    assert(near(label.ax,7) && near(label.ay,11));
+    assert(near(label.w,36) && near(label.h,27) && label.lines.size()==3);
+    assert(label.lines[0]=="alpha" && label.lines[1]=="beta" && label.lines[2]=="gamma");
+    label.p.Set("use_anchored_offset",json::Value(true));
+    label.bag.Set("#anchored_offset_value_x",json::Value(3));
+    label.bag.Set("#anchored_offset_value_y",json::Value(-2));
+    evaluator.Place(root,0,0);
+    assert(near(label.ax,10) && near(label.ay,9));
+    label.p.Set("size",json::Value(json::Value::Array{json::Value(120),json::Value("default")}));
+    label.p.Set("max_size",json::Value(json::Value::Array{json::Value(120),json::Value(0)}));
+    root.measured = label.measured = false;
+    evaluator.Measure(root,200,100,kUnknown,kUnknown,kUnknown,kUnknown,true);
+    evaluator.Place(root,0,0);
+    assert(label.lines.size()==1 && near(label.h,9));
+}
+}
+int main() {
+    hover_tests();
+    for (bool external : {false,true}) for (bool incremental : {false,true}) authored_hover_tests(external,incremental);
+    layout_tests();
+    inherited_bag_tests(false);
+    inherited_bag_tests(true);
+    std::cout << "Widget selection, 450ms cubic authored playback/re-entry, host and cached evaluation, bound offsets and wrapping passed\n";
+}

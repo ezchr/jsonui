@@ -1,4 +1,8 @@
-# Bedrock 26.70.3 JSON UI parity
+# Bedrock 26.70.3 JSON UI audit
+
+This document records the audit of commit `124500b` on `bedrock-26.70-parity-snapshot`.
+Its implementation and test results refer to that snapshot. The merge with upstream `main`
+ports native UI archive loading. Consult the current test results for coverage of the merged tree.
 
 The reference is the installed Windows client build `1.26.7003.0`. Its vanilla `contents.json` lists 205 JSON UI documents. The main UI archive contains 182 and the four section archives contain 23. The vanilla `_ui_defs.json` registers 201 paths. Use the installed files locally when auditing coverage. Regression fixtures in this repository use original definitions.
 

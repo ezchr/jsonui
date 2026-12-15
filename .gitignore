@@ -4,3 +4,5 @@
 /.idea/
 __pycache__/
 *.pyc
+
+/tools/preview/node_modules/

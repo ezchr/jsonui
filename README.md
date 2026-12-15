@@ -1,72 +1,47 @@
 # jsonui
 
-An embeddable C++ library for Minecraft Bedrock JSON UI. Load resource packs, instantiate control templates, evaluate bindings and animations, and render a graphics-API-independent UI scene.
+A standalone C++23 renderer for Minecraft Bedrock's JSON UI, with a WebAssembly editor.
 
 ## Build
 
-Requires CMake 3.28+ (3.31+ for the standalone Glaze build), a C++23 compiler, and [Glaze](https://github.com/stephenberry/glaze). CMake fetches Glaze automatically, or accepts a local checkout through `JSONUI_GLAZE_SOURCE_DIR`.
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+Dependencies (stb, font8x8, QR Code generator) are fetched by CMake. The fallback fonts the game
+uses when a pack has none, GNU Unifont and Noto Sans, are downloaded into `build/fonts` at
+configure time; pass `-DJSONUI_DOWNLOAD_FONTS=OFF` to skip them.
+
+## Render a screen
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel 2
-ctest --test-dir build --output-on-failure
+build/jsonui-render --pack /path/to/resource_pack --size 427 240 --scale 2 --time 1 \
+    pause.pause_screen pause.png
 ```
 
-```cmake
-add_subdirectory(jsonui)
-target_link_libraries(MyApplication PRIVATE jsonui::jsonui)
-```
+`--pack` must contain `ui/`. Add `--assets /path/to/data/resource_packs/vanilla` for the game's
+textures and fonts. Run `jsonui-render --help` for all options.
 
-## Usage
+HUD and menu custom renderers (hearts, armor, hunger, bubbles, crosshair, progress bars, splash
+text, QR codes, GIFs...) draw from `render_options::hud`; renderers that show game-rendered content
+(items, models, profile pictures) ask `render_options::host_images` for pixels.
 
-```cpp
-#include <jsonui/jsonui.hpp>
-
-int main() {
-    jsonui::context ui;
-    if (!ui.load_pack("resource_pack"))
-        return 1;
-
-    auto screen = ui.create<"hud.hud_screen">();
-    screen.set(
-        jsonui::arg<"#player_name">("Steve"),
-        jsonui::arg<"#health">(20)
-    );
-
-    const auto& frame = screen.layout({320, 180});
-}
-```
-
-Supply the bindings and custom renderers expected by the selected resource pack. The example binding names are illustrative. Pack stacks are ordered highest priority first. Use `set_collection_rows` for persistent row identities and `take_animation_notifications` for authored animation events.
-
-Use `screen::take_clip_notifications()` after layout to drain authored `clip_state_change_event` notifications. Each event identifies its control and reports whether the layout now places it entirely outside its clip for render batching.
-
-Use `screen::set_ui_profile` to choose Classic or Pocket layouts and `screen::set_input_mode` to report the host's current input mode. These settings drive the pack's UI variables. Screens start in Classic with keyboard and mouse input.
-
-Set `"focus_enabled": true` on standalone controls that should receive focus, or inherit it from a template such as vanilla's `common.button`. A pointer can still activate a button whose focus is disabled.
-
-After submitting a frame, report its drawn, usable sprites with `screen::notify_sprites_rendered(frame.revision, sprites)`. This releases `wait_until_rendered_to_play` tracks for those controls on the next evaluation. A drawable missing-texture replacement uses `presented_texture::missing_placeholder`.
-
-`load_pack` also reads JSON UI definitions from a locally installed Bedrock pack with `__brarchive/ui.brarchive`. For rendering, `jsonui::assets::texture` provides dimensions and sprite metadata for loose and archived textures. Use `assets::read` with the returned `resource_path` to obtain the encoded image bytes when the texture lives in an archive. See [the Bedrock 26.70.3 parity audit](docs/bedrock-26.70-parity.md) for verification and open gaps.
-
-## Preview
+## Benchmark
 
 ```sh
-./build/jsonui-inspect examples/demo demo.widgets 320 180
+build/jsonui-bench --pack /path/to/resource_pack --frames 120 hud.hud_screen pause.pause_screen
 ```
 
-The browser preview uses Conduit and Emscripten. In repository Settings > Pages, select GitHub Actions as the publishing source, then run the web preview workflow. Pages must be enabled by a repository administrator before deployment. The editor starts with a standalone JSON UI document and automatically indexes Minecraft textures and loads basic fonts. Textures are fetched on demand. Imported textures, resource packs, and vanilla UI templates are optional. Source edits compile live without overwriting the last valid preview. Set `JSONUI_CONDUIT_REF` to pin the Conduit revision.
+Reports, per screen, the median milliseconds to compile, lay out (first, unchanged, after a binding
+change, animated) and rasterize a frame, plus heap allocations per layout.
 
-```sh
-emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF \
-  -DJSONUI_BUILD_TOOLS=OFF -DJSONUI_CONDUIT_SOURCE_DIR=/path/to/conduit
-cmake --build build-web --parallel 2
-python3 -m http.server 8080 --directory build-web/site
-```
+## Editor
 
-jsonui is an independent implementation under development. Full native parity is not yet established; game-specific controls and font metrics require host integration. No proprietary game assets are distributed.
+Configure with `-DJSONUI_BUILD_WEB_PREVIEW=ON` under Emscripten to build `site/`.
 
-## License
+## Licences
 
-[MIT](LICENSE)
+jsonui is MIT. Fetched dependencies keep their own licences: stb (MIT/public domain), font8x8
+(public domain), QR Code generator (MIT), GNU Unifont and Noto Sans (SIL OFL 1.1, licence texts
+downloaded next to the fonts).

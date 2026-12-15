@@ -10,7 +10,8 @@
     --code-font: 13px/21px ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
 }
 
-* { box-sizing: border-box; }
+/* Monaco owns its internal geometry; do not apply the application reset to it. */
+*:not(.monaco-mount *), *:not(.monaco-mount *)::before, *:not(.monaco-mount *)::after { box-sizing: border-box; }
 html, body { width: 100%; height: 100%; overflow: hidden; margin: 0; }
 body { display: flex; flex-direction: column; height: 100dvh; min-height: 0; }
 [hidden] { display: none !important; }
@@ -56,7 +57,7 @@ h2 { margin: 0; text-transform: uppercase; font-size: 11px; font-weight: 650; le
 .muted { color: var(--muted); font-size: 11px; }
 #packs { margin: 2px 0; overflow-wrap: anywhere; }
 
-button, input, select, textarea, .file-button {
+button:not(.monaco-mount *), input:not(.monaco-mount *), select:not(.monaco-mount *), textarea:not(.monaco-mount *), .file-button {
     font: inherit;
     color: inherit;
     background: #262a32;
@@ -66,16 +67,16 @@ button, input, select, textarea, .file-button {
     min-width: 0;
 }
 
-button, .file-button, select { cursor: pointer; }
-button:hover, .file-button:hover { background: #333a46; }
-button:disabled, input:disabled { opacity: .5; cursor: not-allowed; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, .file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+button:not(.monaco-mount *), .file-button, select:not(.monaco-mount *) { cursor: pointer; }
+button:not(.monaco-mount *):hover, .file-button:hover { background: #333a46; }
+button:not(.monaco-mount *):disabled, input:not(.monaco-mount *):disabled { opacity: .5; cursor: not-allowed; }
+button:not(.monaco-mount *):focus-visible, input:not(.monaco-mount *):focus-visible, select:not(.monaco-mount *):focus-visible, textarea:not(.monaco-mount *):focus-visible, .file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 button.primary { background: #b6cbf2; color: #151d2b; border-color: #b6cbf2; font-weight: 650; }
 button.primary:hover { background: #cdddf9; }
 .file-button { position: relative; text-align: center; display: inline-flex; justify-content: center; align-items: center; white-space: nowrap; }
 .file-button input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-#controls { flex: 1; width: 100%; min-height: 0; padding: 4px; font: 11px/1.5 ui-monospace, monospace; }
-#controls option { padding: 3px 2px; }
+#controls, #ui-files { flex: 1; width: 100%; min-height: 0; padding: 4px; font: 11px/1.5 ui-monospace, monospace; }
+#controls option, #ui-files option { padding: 3px 2px; }
 #search { width: 100%; }
 .editor-pane { background: #171a20; border-right: 1px solid var(--border); }
 .pane-heading { flex: 0 0 42px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
@@ -87,9 +88,9 @@ button.primary:hover { background: #cdddf9; }
 .editor-toolbar .live-control { margin-left: auto; }
 
 .code-editor { flex: 1; min-height: 0; min-width: 0; position: relative; display: flex; overflow: hidden; background: #15181e; }
-.line-numbers { flex: 0 0 45px; width: 45px; padding: 12px 10px 12px 0; margin: 0; text-align: right; overflow: hidden; user-select: none; color: #687688; font: var(--code-font); background: #171a20; border-right: 1px solid #282d36; }
+.fallback-line-numbers { flex: 0 0 45px; width: 45px; padding: 12px 10px 12px 0; margin: 0; text-align: right; overflow: hidden; user-select: none; color: #687688; font: var(--code-font); background: #171a20; border-right: 1px solid #282d36; }
 .code-content { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden; }
-.highlight, #source {
+.fallback-highlight, #source {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -108,7 +109,7 @@ button.primary:hover { background: #cdddf9; }
     text-align: left;
     text-indent: 0;
 }
-.highlight { overflow: hidden; color: #d9e1ed; pointer-events: none; background: transparent; }
+.fallback-highlight { overflow: hidden; color: #d9e1ed; pointer-events: none; background: transparent; }
 #source { color: transparent; -webkit-text-fill-color: transparent; caret-color: #fff; background: transparent; resize: none; outline: none; overflow: auto; scrollbar-gutter: stable; }
 #source::selection { background: #81a8f44d; color: transparent; }
 #source:focus-visible { outline: none; }
@@ -144,7 +145,8 @@ button.primary:hover { background: #cdddf9; }
     touch-action: none;
 }
 .stage:focus-visible { outline: 1px solid var(--accent); }
-.stage canvas { grid-area: 1 / 1; display: block; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; image-rendering: pixelated; touch-action: none; }
+.stage canvas { grid-area: 1 / 1; display: block; min-width: 0; min-height: 0; max-width: 100%; max-height: 100%; image-rendering: auto; touch-action: none; }
+.stage[data-pixel-perfect="true"] canvas { image-rendering: pixelated; }
 .stage[data-renderer="software"] #canvas, .stage[data-renderer="conduit"] #surface { visibility: hidden; pointer-events: none; }
 .empty-state { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: #c0c8d5; background: #15181ec9; pointer-events: none; }
 .render-footer { border-bottom: 1px solid var(--border); overflow: hidden; }
@@ -190,3 +192,31 @@ button.primary:hover { background: #cdddf9; }
 #textures { flex: 1; width: 100%; min-height: 0; padding: 4px; font: 11px/1.5 ui-monospace, monospace; }
 #textures option { padding: 3px 2px; }
 #texture-count { margin: 0; }
+
+.monaco-mount { position: absolute; inset: 0; min-width: 0; min-height: 0; line-height: normal; font: 14px/normal Consolas, "Cascadia Mono", "SFMono-Regular", "Liberation Mono", monospace; }
+#controls, #ui-files { overflow: auto; }
+#editor-engine { margin-left: auto; white-space: nowrap; }
+
+.fragment-scope { display: inline-flex; gap: 5px; align-items: center; color: var(--muted); font-size: 11px; }
+#fragment-scope { width: 94px; padding: 5px 6px; font: 12px Consolas, monospace; }
+
+/* Native touch editor: no transparent highlight overlay or tiny input fields. */
+body { height: var(--visual-height, 100dvh); }
+.native-editor #source { color: #e1e6ef; -webkit-text-fill-color: currentColor; background: #15181e; font-size: 16px; line-height: 1.5; }
+.native-editor #source::selection { color: #fff; background: #48638f; }
+@media (max-width: 900px), (pointer: coarse) {
+    .header { padding-left: max(10px, env(safe-area-inset-left)); padding-right: max(10px, env(safe-area-inset-right)); }
+    .mobile-nav { display: flex; }
+    .header-separator, #status { display: none; }
+    .workspace { display: flex; padding-bottom: env(safe-area-inset-bottom); }
+    .workspace > * { display: none; flex: 1; }
+    .workspace[data-panel="explorer"] > .explorer, .workspace[data-panel="editor"] > .editor-pane, .workspace[data-panel="preview"] > .preview-pane { display: flex; }
+    .toolbar button, .toolbar select, .toolbar .file-button, .mobile-nav button { min-height: 40px; }
+    .header h1 { font-size: 14px; }
+    .toolbar input:not([type="checkbox"]), .toolbar select, #bindings { font-size: 16px; }
+    .preview-toolbar { max-height: 35%; overflow-y: auto; }
+    .inspector { flex: 0 1 23%; min-height: 90px; }
+    .stage { margin: 5px; }
+    #font-state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (max-width: 370px) { .header h1 { font-size: 12px; } .mobile-nav { gap: 2px; } .mobile-nav button { padding: 5px; } }

@@ -5,11 +5,24 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        parser: [OFF, ON]
+        compiler: [g++-14, clang++-18]
     steps:
       - uses: actions/checkout@v4
       - uses: lukka/get-cmake@v3.31.6
-      - run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build
-      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DJSONUI_REFERENCE_PARSER=${{ matrix.parser }}
+      - run: sudo apt-get update && sudo apt-get install -y g++-14 clang-18 ninja-build fonts-dejavu-core
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
       - run: cmake --build build --parallel 2
-      - run: ctest --test-dir build --output-on-failure
+      - run: JSONUI_TEST_THEME_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ctest --test-dir build --output-on-failure
+      - name: Render the demo pack
+        run: build/jsonui-render --pack examples/demo --size 427 240 --scale 2 demo.main demo.png && test -s demo.png
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lukka/get-cmake@v3.31.6
+      - run: sudo apt-get update && sudo apt-get install -y g++-14 ninja-build fonts-dejavu-core
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++-14 "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -O1"
+      - run: cmake --build build --parallel 2
+      - run: JSONUI_TEST_THEME_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf ctest --test-dir build --output-on-failure
+      - name: Render the demo pack under ASan/UBSan
+        run: build/jsonui-render --pack examples/demo --size 427 240 --scale 2 demo.main demo.png && test -s demo.png

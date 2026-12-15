@@ -22,22 +22,22 @@ jobs:
         with:
           version: '4.0.23'
           actions-cache-folder: emsdk-cache
-      - uses: actions/checkout@v4
-        with:
-          repository: theperlinproject/conduit
-          ref: ${{ vars.JSONUI_CONDUIT_REF || 'main' }}
-          path: dependencies/conduit
-      - name: Build preview with Glaze and Conduit
+      - name: Build preview (engine and CPU rasterizer)
         run: |
           emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TESTS=OFF -DJSONUI_BUILD_TOOLS=OFF \
-            -DJSONUI_CONDUIT_SOURCE_DIR="$GITHUB_WORKSPACE/dependencies/conduit"
+            -DJSONUI_BUILD_WEB_PREVIEW=ON -DJSONUI_BUILD_TOOLS=OFF -DJSONUI_DOWNLOAD_FONTS=OFF
           cmake --build build-web --parallel 2
-      - name: Verify incremental preview asset staging
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build Monaco editor and language workers
         run: |
-          cmake -E rm -f build-web/site/preview.js
-          cmake --build build-web --target jsonui-preview --parallel 2
-          cmake -E compare_files tools/preview/web/preview.js build-web/site/preview.js
+          npm --prefix tools/preview install --no-audit --no-fund
+          node tools/preview/build-editor.mjs build-web/site
+          test -s build-web/site/monaco/editor.js
+          test -s build-web/site/monaco/editor.css
+          test -s build-web/site/monaco/json.worker.js
+          test -s build-web/site/monaco/editor.worker.js
       - name: Index public Bedrock assets
         run: |
           git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Mojang/bedrock-samples samples-index
@@ -45,15 +45,32 @@ jobs:
           test -s build-web/site/jsonui-preview.wasm
           test -s build-web/site/jsonui-preview.js
           test -s build-web/site/index.html
+          test ! -e build-web/site/vanilla-ui.zip
           node --input-type=module --check < build-web/site/preview.js
           node --input-type=module --check < build-web/site/editor.js
           node --input-type=module --check < build-web/site/zip.js
-          node tests/preview_sprite_test.mjs
-          node tests/preview_archive_test.mjs
+          node --input-type=module --check < build-web/site/fonts.js
+          node --input-type=module --check < build-web/site/language.js
+          node --input-type=module --check < build-web/site/monaco-editor.js
+          git -C samples-index checkout HEAD -- resource_pack/ui
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          from zipfile import ZipFile, ZIP_DEFLATED
+          root = Path('samples-index/resource_pack')
+          with ZipFile('bedrock-ui-test.zip', 'w', ZIP_DEFLATED) as archive:
+              for path in sorted((root / 'ui').rglob('*.json')):
+                  archive.write(path, path.relative_to(root))
+          PYCODE
+          echo "JSONUI_CORPUS_ZIP=$PWD/bedrock-ui-test.zip" >> "$GITHUB_ENV"
+          sudo apt-get install -y fonts-dejavu-core
+          JSONUI_CORPUS_ZIP="$PWD/bedrock-ui-test.zip" JSONUI_TEST_THEME_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf node --test tools/preview/tests/*.test.mjs
           cp LICENSE build-web/site/LICENSE-jsonui.txt
-          cp dependencies/conduit/LICENSE build-web/site/LICENSE-conduit.txt
-          if [ -f build-web/_deps/glaze-src/LICENSE ]; then cp build-web/_deps/glaze-src/LICENSE build-web/site/LICENSE-glaze.txt; fi
-          printf '{"jsonui":"%s","conduit":"%s"}\n' "$GITHUB_SHA" "$(git -C dependencies/conduit rev-parse HEAD)" > build-web/site/version.json
+          printf '{"jsonui":"%s"}\n' "$GITHUB_SHA" > build-web/site/version.json
+      - name: Smoke-test the assembled preview in Chromium
+        run: |
+          node tools/preview/node_modules/playwright/cli.js install --with-deps chromium
+          node tools/preview/tests/browser-smoke.mjs build-web/site
+          node tools/preview/tests/browser-interaction.mjs build-web/site
       - uses: actions/upload-artifact@v4
         with:
           name: jsonui-web

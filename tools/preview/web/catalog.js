@@ -1,0 +1,173 @@
+// Property vocabulary observed in vanilla and resource-pack UI definitions.
+// Discovery is not a promise of runtime implementation. Values can be expressions.
+export const observedProperties = {
+    control: {
+        "array": "factory_variables focus_container_custom_right focus_mapping full_storage_color grid_position hover_color initial_uv modifications notify_on_ellipses pressed_color state_controls tiled_scale",
+        "array|number|string": "from to",
+        "array|object|string": "variables",
+        "array|string": "anims background_color bindings button_mappings color color1 color2 controls focus_container_custom_left focus_container_custom_up grid_dimensions images max_size min_size offset primary_color size text_labels uv uv_size",
+        "bool": "absorbs_input allow_clipping allow_debug_missing_texture always_accepts_input always_handle_controller_direction always_handle_pointer always_listen_to_input always_listening always_rotate bilinear cache_screen can_be_deselected clip_pixelperfect color_corrected constrain_to_rect consume_event contained default_size_scales_to_ratio disable_anim_fast_forward enable_scissor_test enabled_newline follows_cursor force_texture_reload gamepad_cursor_deflection_mode gamepad_deflection_mode hover_enabled ignoreCollectionItem inherit_max_sibling_height inherit_max_sibling_width inline_modal is_modal is_showing_menu keep_ratio load_screen_immediately looping low_frequency_rendering modal notify_ellipses_sibling prevent_touch_input propagate_alpha render_game_behind render_only_when_topmost replaced_while_inactive resettable reversible scale_from_starting_alpha screen_draws_last screen_not_flushable selected send_telemetry should_be_skipped_during_automation should_steal_mouse ttsIgnoreChildrenEnumeration ttsSectionContainer tts_ignore_subsections tts_play_on_unchanged_focus_control tts_skip_children tts_skip_message use_anchored_offset use_child_anchors use_last_focus use_priority use_selected_skin wait_until_rendered_to_play",
+        "bool|string": "clips_children close_on_player_hurt consume_hover_events enable_profanity_filter enabled fill focus_container focus_enabled focus_magnet_enabled focus_wrap_enabled force_render_below hide_hyphen ignored localize shadow tiled tts_ignore_count tts_inherit_siblings visible",
+        "number": "camera_tilt_degrees clip_ratio collection_index fps frame_step hover_alpha initial_button_slice pressed_alpha rotate_speed rotation_x rotation_y scroll_speed sound_pitch sound_volume starting_rotation tts_value_order_priority",
+        "number|string": "alpha default_focus_precedence duration font_scale_factor frame_count inner_radius layer line_padding locked_alpha max_length maximum_grid_items outer_radius priority toggle_group_default_selected toggle_group_forced_index tts_control_type_order_priority",
+        "object": "control_ids property_bag_for_children",
+        "object|string": "factory property_bag",
+        "string": "activated allow_scroll_even_when_content_fits always_handle_scrolling analog_button_name anchor_from anchor_to anim_type animation_reset_name background_control background_hover_control backup_font_type checked_control checked_hover_control checked_locked_control checked_locked_hover_control clip_direction clip_offset clip_state_change_event coco_presentation collection_name control_name cycler_manager_size_control_target debug default_control destroy_at_end draggable dropdown_area dropdown_content_control dropdown_name easing enable_directional_toggling end_event focus_change_down focus_change_left focus_change_right focus_change_up focus_identifier focus_navigation_mode_down focus_navigation_mode_left focus_navigation_mode_right focus_navigation_mode_up font_size font_type gamepad_cursor gesture_tracking_button grayscale grid_dimension_binding grid_fill_direction grid_item_template grid_item_when_current grid_item_when_not_current grid_rescaling_type hover_button_name hover_control hover_text_max_width indent_control iterate_left_button_name iterate_right_button_name jump_to_bottom_on_update locked_color locked_control next next_sub_page_button_name orientation place_holder_control place_holder_text_hover_color play_event pressed_control prev_sub_page_button_name progress_control progress_hover_control radio_toggle_group renderer reset_event reset_on_focus_lost rotation scroll_box_and_track_panel scroll_content scroll_view_port scrollbar_always_visible scrollbar_box scrollbar_touch_button scrollbar_track scrollbar_track_button secondary_color select_button_name slice_count slider_box_control slider_collection_name slider_deselected_button slider_direction slider_name slider_select_on_hover slider_selected_button slider_small_decrease_button slider_small_increase_button slider_steps slider_track_button sound_name start_event target_cycler_to_compare text text_alignment text_box_name text_color text_control text_edit_box_grid_collection_name text_tts text_type texture texture_file_system toggle_default_state toggle_grid_collection_name toggle_name toggle_off_button toggle_on_button tooltip_area tooltip_bottom_content_control tooltip_name tooltip_top_content_control tooltip_tts_value touch_mode tts_control_header tts_index_priority tts_name tts_override_control_value tts_section_header tts_skip_enumeration tts_toggle_off tts_toggle_on tts_value_changed type unchecked_control unchecked_hover_control unchecked_locked_control unchecked_locked_hover_control use_custom_pocket_toast virtual_keyboard_buffer_control zip_folder",
+    },
+    binding: {
+        "bool": "resolve_ancestor_scope",
+        "bool|string": "resolve_sibling_scope",
+        "string": "binding_collection_name binding_collection_prefix binding_condition binding_name binding_name_override binding_type ignored source_control_name source_property_name target_property_name",
+    },
+    mapping: {
+        "bool": "consume_event handle_deselect handle_select ignore_input_scope",
+        "bool|string": "button_up_right_of_first_refusal",
+        "string": "from_button_id ignored input_mode_condition mapping_type scope to_button_id",
+    },
+    modification: {
+        "array": "value",
+        "string": "array_name control_name operation",
+    },
+    factory: {
+        "array|string": "factory_variables",
+        "number": "max_children_size",
+        "object|string": "control_ids",
+        "string": "control_name name",
+    },
+};
+
+export const observedEnums = {
+    "type": [
+        "button",
+        "carousel_label",
+        "collection_panel",
+        "custom",
+        "dropdown",
+        "edit_box",
+        "factory",
+        "grid",
+        "grid_page_indicator",
+        "image",
+        "image_cycler",
+        "input_panel",
+        "label",
+        "label_cycler",
+        "panel",
+        "screen",
+        "scroll_track",
+        "scroll_view",
+        "scrollbar_box",
+        "selection_wheel",
+        "slider",
+        "slider_box",
+        "stack_panel",
+        "toggle",
+        "tooltip_trigger"
+    ],
+    "font_type": [
+        "MinecraftRegular",
+        "MinecraftTen",
+        "default",
+        "rune",
+        "smooth"
+    ],
+    "backup_font_type": [
+        "UIFont"
+    ],
+    "font_size": [
+        "extra_large",
+        "large",
+        "medium",
+        "normal",
+        "small"
+    ],
+    "renderer": [
+        "actor_portrait_renderer",
+        "animated_gif_renderer",
+        "armor_renderer",
+        "banner_pattern_renderer",
+        "bubbles_renderer",
+        "bundle_tooltip_renderer",
+        "camera_renderer",
+        "credits_renderer",
+        "cursor_renderer",
+        "dash_renderer",
+        "debug_screen_renderer",
+        "editor_compass_renderer",
+        "editor_gizmo_renderer",
+        "editor_volume_highlight_renderer",
+        "enchanting_book_renderer",
+        "equipment_preview_renderer",
+        "flying_item_renderer",
+        "gradient_renderer",
+        "heart_renderer",
+        "horse_heart_renderer",
+        "horse_jump_renderer",
+        "hotbar_cooldown_renderer",
+        "hotbar_renderer",
+        "hotbar_slots_renderer",
+        "hover_text_renderer",
+        "hud_player_renderer",
+        "hunger_renderer",
+        "inventory_item_renderer",
+        "live_horse_renderer",
+        "live_player_renderer",
+        "locator_bar",
+        "mob_effects_renderer",
+        "name_tag_renderer",
+        "panorama_renderer",
+        "paper_doll_renderer",
+        "profile_image_renderer",
+        "progress_bar_renderer",
+        "progress_indicator_renderer",
+        "qr_code_renderer",
+        "splash_text_renderer",
+        "trial_time_renderer",
+        "vignette_renderer",
+        "web_view_renderer"
+    ],
+    "text_type": [
+        "ExtendedASCII"
+    ],
+    "clip_direction": [
+        "down",
+        "left",
+        "right",
+        "up"
+    ],
+    "anim_type": [
+        "alpha",
+        "aseprite_flip_book",
+        "color",
+        "flip_book",
+        "offset",
+        "size",
+        "uv",
+        "wait"
+    ],
+    "easing": [
+        "in_back",
+        "in_bounce",
+        "in_cubic",
+        "in_expo",
+        "in_out_back",
+        "in_out_circ",
+        "in_out_cubic",
+        "in_out_expo",
+        "in_out_sine",
+        "in_quad",
+        "in_quart",
+        "in_quint",
+        "in_sine",
+        "linear",
+        "out_back",
+        "out_bounce",
+        "out_cubic",
+        "out_expo",
+        "out_quad",
+        "out_sine"
+    ],
+    "grid_fill_direction": [
+        "vertical"
+    ]
+};

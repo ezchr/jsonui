@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <title>JSON UI Preview</title>
     <link rel="stylesheet" href="style.css">
 </head>
@@ -12,9 +12,9 @@
         <span class="header-separator"></span>
         <span id="status" role="status">Starting WebAssembly...</span>
         <nav class="mobile-nav" aria-label="Workspace panels">
-            <button data-panel="explorer">Packs</button>
-            <button data-panel="editor">Editor</button>
-            <button data-panel="preview">Preview</button>
+            <button data-panel="explorer" aria-pressed="false">Packs</button>
+            <button data-panel="editor" aria-pressed="true">Editor</button>
+            <button data-panel="preview" aria-pressed="false">Preview</button>
         </nav>
     </header>
     <main class="workspace" id="workspace" data-panel="editor">
@@ -23,32 +23,42 @@
                 <h2>Assets</h2>
                 <p id="asset-state" class="muted" role="status">Preparing Minecraft textures and fonts...</p>
                 <button id="asset-retry">Reload Minecraft assets</button>
+                <label class="file-button" title="font/ files from the game's vanilla resource pack: default8.png, glyph_XX.png, ascii_sga.png, font_metadata.json, emoticons.json, smooth/*, .ttf/.otf">Add Minecraft fonts<input type="file" id="font-files" accept=".png,.ttf,.otf,.json,.fontdata,.dat" multiple></label>
                 <label class="file-button">Add custom textures<input type="file" id="texture-files" accept=".png,.tga,.json" multiple></label>
+                <label class="file-button">Import UI / resource-pack ZIP<input type="file" id="archive" accept=".zip,.mcpack"></label>
+                <label class="file-button">Import UI / pack folder<input type="file" id="folder" webkitdirectory multiple></label>
                 <details class="pack-options">
                     <summary>Optional resource packs</summary>
-                    <button id="vanilla">Import vanilla UI templates</button>
+                    <button id="vanilla">Reload vanilla UI templates</button>
                     <button id="fonts">Load additional fonts</button>
-                    <label class="file-button">Add pack folder<input type="file" id="folder" webkitdirectory multiple></label>
-                    <label class="file-button">Add pack archive<input type="file" id="archive" accept=".zip,.mcpack"></label>
                     <button id="demo">Open widget example</button>
                     <p id="packs" class="muted">No UI templates imported</p>
                 </details>
             </section>
             <section class="control-browser">
                 <div class="tabs explorer-tabs" role="tablist" aria-label="Asset browser">
-                    <button id="tab-textures" role="tab" aria-selected="true" aria-controls="textures-panel" data-explorer="textures">Textures</button>
-                    <button id="tab-controls" role="tab" aria-selected="false" aria-controls="controls-panel" data-explorer="controls">Templates</button>
+                    <button id="tab-textures" role="tab" aria-selected="false" aria-controls="textures-panel" data-explorer="textures">Textures</button>
+                    <button id="tab-controls" role="tab" aria-selected="true" aria-controls="controls-panel" data-explorer="controls">Templates</button>
+                    <button id="tab-files" role="tab" aria-selected="false" aria-controls="files-panel" data-explorer="files">Files</button>
                 </div>
-                <section id="textures-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-textures">
+                <section id="textures-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-textures" hidden>
                     <input id="texture-search" placeholder="Search texture paths" aria-label="Search texture paths">
                     <select id="textures" size="12" aria-label="Texture paths"></select>
                     <button id="insert-texture" disabled>Insert texture path</button>
                     <p id="texture-count" class="muted"></p>
                 </section>
-                <section id="controls-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-controls" hidden>
+                <section id="controls-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-controls">
                     <input id="search" placeholder="Filter definitions" aria-label="Filter definitions">
                     <select id="controls" size="12" aria-label="Control definitions"></select>
+                    <button id="open-template">Open definition</button>
+                    <button id="insert-template">Insert reference</button>
                     <span id="control-count" class="muted">No templates imported</span>
+                </section>
+                <section id="files-panel" class="explorer-list" role="tabpanel" aria-labelledby="tab-files" hidden>
+                    <input id="file-search" placeholder="Search original UI files" aria-label="Search UI files">
+                    <select id="ui-files" size="12" aria-label="Original UI files"></select>
+                    <button id="open-ui-file">Open original JSON</button>
+                    <p id="file-count" class="muted"></p>
                 </section>
             </section>
         </aside>
@@ -57,35 +67,37 @@
             <div class="toolbar editor-toolbar">
                 <button id="new">New</button>
                 <label class="file-button">Open JSON<input type="file" id="open-json" accept=".json,.jsonc,application/json"></label>
-                <button id="save">Download</button>
+                <button id="save" title="Download JSON (Ctrl+S / Cmd+S)">Download</button>
+                <label class="fragment-scope" title="Namespace for pasted fragments without a namespace">Scope <input id="fragment-scope" value="preview" list="namespaces" aria-label="Fragment namespace"><datalist id="namespaces"></datalist></label>
                 <label class="live-control"><input type="checkbox" id="live" checked> Live</label>
                 <button id="compile" class="primary">Run</button>
             </div>
             <div class="code-editor" id="source-editor">
-                <pre id="line-numbers" class="line-numbers" aria-hidden="true"></pre>
+                <pre id="line-numbers" class="fallback-line-numbers" aria-hidden="true"></pre>
                 <div class="code-content">
-                    <pre id="highlight" class="highlight" aria-hidden="true"></pre>
+                    <pre id="highlight" class="fallback-highlight" aria-hidden="true"></pre>
                     <textarea id="source" aria-label="JSON UI source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
                 </div>
             </div>
-            <div class="editor-footer"><span id="compile-state" role="status">Ready</span><span id="cursor-position" class="muted">Ln 1, Col 1</span></div>
+            <div class="editor-footer"><span id="compile-state" role="status">Ready</span><span id="editor-engine" class="muted">Loading Monaco...</span><span id="cursor-position" class="muted">Ln 1, Col 1</span></div>
         </section>
         <section class="preview-pane" aria-label="Rendered preview">
             <div class="pane-heading"><h2>Preview</h2><select id="entry" aria-label="Preview entry control"></select></div>
             <div class="toolbar preview-toolbar">
+                <label>Device <select id="device" aria-label="Preview device"><option value="custom">Custom</option><option value="desktop">Desktop</option><option value="phone">Phone (landscape)</option><option value="portrait">Phone (portrait)</option><option value="tablet">Tablet</option></select></label>
                 <label>Width <input id="width" type="number" min="64" max="4096" value="960"></label>
                 <label>Height <input id="height" type="number" min="64" max="4096" value="540"></label>
                 <label>Scale <select id="scale"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
                 <button id="play">Pause</button>
-                <label class="live-control"><input id="guides" type="checkbox" checked> Guides</label>
+                <label class="live-control" title="Keep each GUI pixel at an integer device-pixel scale for sharp fonts and sprites"><input id="pixel-perfect" type="checkbox" checked> Pixel perfect</label>
+                <label class="live-control"><input id="guides" type="checkbox"> Guides</label>
             </div>
-            <div class="stage" id="stage" data-renderer="software" tabindex="0" aria-label="Interactive JSON UI preview">
-                <canvas id="canvas" width="960" height="540" aria-hidden="true"></canvas>
-                <canvas id="surface" width="960" height="540" aria-hidden="true"></canvas>
+            <div class="stage" id="stage" data-renderer="software" data-render-state="pending" tabindex="0" aria-label="Interactive JSON UI preview">
+                                <canvas id="surface" width="960" height="540" aria-hidden="true"></canvas>
                 <div id="empty" class="empty-state" hidden></div>
-                <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false"></textarea>
+                <textarea id="text-input" class="input-proxy" tabindex="-1" aria-label="Preview text field" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea>
             </div>
-            <div class="render-footer"><span id="renderer">Starting renderer...</span><span id="draw-count" class="muted"></span></div>
+            <div class="render-footer"><span id="renderer">Starting renderer...</span><span id="font-state" class="muted"></span><span id="draw-count" class="muted"></span></div>
             <div class="inspector">
                 <div class="tabs" role="tablist" aria-label="Preview inspector">
                     <button role="tab" aria-selected="true" aria-controls="host-panel" id="tab-host" data-tab="host">Host data</button>
@@ -94,7 +106,7 @@
                 </div>
                 <section class="tab-panel host-panel" id="host-panel" role="tabpanel" aria-labelledby="tab-host">
                     <textarea id="bindings" spellcheck="false" aria-label="Host bindings">{}</textarea>
-                    <div class="host-toolbar"><span class="muted">#bindings, $variables and collection arrays</span><button id="apply">Apply</button></div>
+                    <div class="host-toolbar"><label title="Simulated host environment; explicit host data overrides these">Host <select id="host-profile" aria-label="Host environment"><option value="desktop">Windows desktop</option><option value="gamepad">Windows gamepad</option><option value="pocket">Pocket / touch</option><option value="tablet">Tablet / touch</option><option value="console">Console (Xbox)</option><option value="education">Education</option></select></label><span class="muted">#bindings, $variables, collections</span><button id="apply">Apply</button></div>
                 </section>
                 <section class="tab-panel" id="diagnostics-panel" role="tabpanel" aria-labelledby="tab-diagnostics" hidden><pre id="diagnostics" aria-live="polite"></pre></section>
                 <section class="tab-panel" id="events-panel" role="tabpanel" aria-labelledby="tab-events" hidden><pre id="events"></pre></section>

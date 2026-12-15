@@ -29,6 +29,7 @@ export function zipReader(bytes) {
     }
     return {
         names: [...entries.keys()],
+        size(name) { return entries.get(name)?.size; },
         async read(name) {
             const entry = entries.get(name);
             if (!entry || entry.flags & 1 || entry.size > 32 * 1024 * 1024)

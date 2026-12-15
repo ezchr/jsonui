@@ -10,14 +10,14 @@ inline double slider_steps(const json::Value& properties, const json::Value& bag
     const auto* steps = bag.Find("#slider_steps");
     if (!steps || !steps->IsNumber())
         steps = properties.Find("slider_steps");
-    if (!steps || !steps->IsNumber() || !std::isfinite(steps->number))
+    if (!steps || !steps->IsNumber() || !std::isfinite(steps->NumberOr()))
         return 1;
-    return std::clamp(std::floor(steps->number), 1., 1000000.);
+    return std::clamp(std::floor(steps->NumberOr()), 1., 1000000.);
 }
 
 inline double slider_value(const json::Value& bag) noexcept {
     const auto* number = bag.Find("#slider_value");
-    return number && number->IsNumber() && std::isfinite(number->number) ? number->number : 0.;
+    return number && number->IsNumber() && std::isfinite(number->NumberOr()) ? number->NumberOr() : 0.;
 }
 
 inline double slider_fraction(double number, double steps) noexcept {

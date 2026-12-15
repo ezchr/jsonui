@@ -1,10 +1,9 @@
 #pragma once
-#include "jsonui/args.hpp"
+#include "jsonui/value.hpp"
 
 #include <deque>
 #include <functional>
 #include <memory>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,8 +19,6 @@ class UiLibrary {
         const json::Value* json = nullptr;
         std::string key;
         std::string ns;
-        std::size_t sourceFile = 0;
-        const json::Value* resolvedJson = nullptr;
     };
 
     void SetRoots(std::vector<std::string> roots);
@@ -46,6 +43,14 @@ class UiLibrary {
     }
 
     void SetPackRoots(std::vector<std::string> roots);
+
+    // Native (engine-supplied) variables layered over pack globals.
+    void SetNativeVariables(Vars natives) {
+        nativeVars = std::move(natives);
+        globalsLoaded = false;
+        globals.clear();
+    }
+
     std::vector<std::string> References();
     static std::shared_ptr<UiLibrary> WithDocument(std::shared_ptr<UiLibrary> base, json::Value document);
 
@@ -90,18 +95,17 @@ class UiLibrary {
         std::unordered_map<std::string, std::vector<std::pair<std::string, const json::Value*>>> nested;
     };
 
-    void LoadNamespace(const std::string& name, Namespace& ns, std::span<const std::size_t> entries);
-    void RegisterPackDefinitions();
-    void LoadPackResource(std::vector<Def>& definitions, std::span<const File> layers);
+    void LoadNamespace(const std::string& name, Namespace& ns);
     static uint64_t Stamp(const std::string& path);
 
     std::vector<std::string> roots;
     std::vector<File> files;
     std::unordered_map<std::string, Namespace> namespaces;
     std::deque<json::Value> documents;
-    std::vector<std::string> archivedGlobals;
     std::shared_ptr<UiLibrary> parentLibrary;
     Vars globals;
+    std::vector<std::optional<std::string>> archivedGlobals;
+    Vars nativeVars;
     bool globalsLoaded = false;
     bool packRoots = false;
     DefinitionFilter definitionFilter;
@@ -109,24 +113,20 @@ class UiLibrary {
     std::string globalsPath;
     std::vector<std::string> problems;
     std::vector<std::string> watched;
+    std::vector<std::string> watchedArchiveDirectories;
+    size_t watchedJsonCount = 0;
+    size_t watchedArchiveCount = 0;
     std::vector<std::pair<std::string, uint64_t>> stamps;
 };
 
 struct Node;
 
-struct ScreenEnvironment {
-    ui_profile profile = ui_profile::classic;
-    input_mode inputMode = input_mode::keyboard_mouse;
-};
-
 struct DeferredFactory {
     std::string key, ns, parentPath;
     std::shared_ptr<const Vars> vars;
-    ScreenEnvironment environment;
     int depth = 0;
     bool attempted = false;
     std::shared_ptr<Node> compiled;
-    std::unordered_set<std::string> invalidControls;
 };
 
 struct FactoryControl {
@@ -134,17 +134,6 @@ struct FactoryControl {
     std::shared_ptr<Node> second;
     std::shared_ptr<DeferredFactory> deferred;
 };
-
-inline const json::Value* FactoryConfig(const json::Value& properties, std::string_view type) {
-    if (type == "factory") {
-        const auto* name = properties.Find("control_name");
-        const auto* ids = properties.Find("control_ids");
-        if ((name && !name->IsNull()) || (ids && !ids->IsNull()))
-            return &properties;
-    }
-    const auto* config = properties.Find("factory");
-    return config && config->IsObject() ? config : nullptr;
-}
 
 struct Node {
     std::string name;
@@ -159,7 +148,6 @@ struct Node {
     std::vector<std::unique_ptr<Node>> children;
     std::unique_ptr<Node> gridTemplate;
     std::vector<FactoryControl> factoryControls;
-    std::shared_ptr<const Vars> factoryVariables;
     std::string type;
     std::string ns;
 };
@@ -169,15 +157,12 @@ struct BuildReport {
     std::unordered_set<std::string> structuralBindings;
     std::unordered_set<std::string> missingControls;
     std::unordered_set<std::string> unresolvedVariables;
-    std::unordered_set<std::string> invalidControls;
 };
 
 std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference, const Vars& rootVars,
                                 BuildReport& report, bool deferFactories = false,
-                                const Vars* screenBindings = nullptr, ScreenEnvironment environment = {});
+                                const Vars* screenBindings = nullptr);
 std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report);
-std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
-                                        BuildReport& report);
 
 json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved = nullptr);
