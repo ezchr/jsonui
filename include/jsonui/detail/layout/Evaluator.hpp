@@ -31,7 +31,9 @@ class Evaluator {
 
     void Place(LNode& n, float ax, float ay);
 
-    void FitScrollbars(LNode& n);
+    void FitScrollbars(LNode& n, bool provisional = false);
+    void ResolvePageIndicators(LNode& n);
+    void LayoutTooltips(LNode& root, float width, float height);
 
     void FitSliders(LNode& n);
 
@@ -178,6 +180,7 @@ class Evaluator {
 
     void ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars);
     void ResolveCycler(LNode& n);
+    void ResolveWheelStates(LNode& wheel, const Vars* vars) const;
 
     const std::string& AnimKey(const LNode& n) const;
 
@@ -195,6 +198,13 @@ class Evaluator {
         int limit;
     };
     std::unordered_map<const LNode*, FittedGrid> fittedGrids;
+    struct PageIndicator {
+        std::vector<Collection> collections;
+        Vars variables;
+        std::string generatedScope;
+        bool parentVisible;
+    };
+    std::unordered_map<const LNode*, PageIndicator> pageIndicators;
     struct SiblingFactoryOutput {
         std::vector<std::unique_ptr<LNode>> children;
         int maximum;

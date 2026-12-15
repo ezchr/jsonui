@@ -1,4 +1,5 @@
 #include "jsonui/detail/WidgetState.hpp"
+#include "jsonui/detail/SelectionWheel.hpp"
 #include "jsonui/detail/InputNavigation.hpp"
 
 #include <algorithm>
@@ -16,6 +17,26 @@ std::string string_property(const value& props, std::string_view name) {
 bool flag(const value& props, std::string_view name) {
     const auto* entry = props.Find(name);
     return entry && ((entry->IsBool() && entry->BoolOr()) || (entry->IsNumber() && entry->NumberOr() != 0));
+}
+
+std::string named_mapping(const control& node, std::string_view action,
+                          std::optional<input_mode> mode = std::nullopt, bool focused = false) {
+    const auto* mappings = node.properties.Find("button_mappings");
+    if (mappings && mappings->IsArray())
+        for (const auto& mapping : mappings->ArrayOrEmpty()) {
+            if (string_property(mapping, "from_button_id") != action || flag(mapping, "ignored"))
+                continue;
+            const auto type = string_property(mapping, "mapping_type");
+            if (mode) {
+                const bool gamepad = *mode == input_mode::gamepad || *mode == input_mode::gamepad_and_mouse;
+                const auto condition = string_property(mapping, "input_mode_condition");
+                if ((condition == "gamepad" && !gamepad) || (condition == "not_gamepad" && gamepad))
+                    continue;
+            }
+            if (type == "global" || (focused && (type == "pressed" || type == "focused")))
+                return string_property(mapping, "to_button_id");
+        }
+    return std::string(action);
 }
 
 bool continuation(unsigned char byte) {
@@ -125,6 +146,7 @@ void widget_state::prune(const key_set& previous, const key_set& live) {
     std::erase_if(scroll_offsets, [&](const auto& entry) {
         return removed(entry.first);
     });
+    std::erase_if(wheel_selections, [&](const auto& entry) { return removed(entry.first); });
     std::erase_if(cycler_pages, [&](const auto& entry) {
         return removed(entry.first);
     });
@@ -149,13 +171,77 @@ void widget_state::cycle(const frame& scene, std::string_view action) {
             continue;
         const auto next = string_property(control.properties, "next_sub_page_button_name");
         const auto previous = string_property(control.properties, "prev_sub_page_button_name");
-        if (action != next && action != previous)
+        auto routed = std::string(action);
+        if (routed != next && routed != previous)
+            if (const auto* mappings = control.properties.Find("button_mappings"))
+                for (const auto& mapping : mappings->ArrayOrEmpty()) {
+                    if (string_property(mapping, "from_button_id") != action ||
+                        string_property(mapping, "mapping_type") != "global")
+                        continue;
+                    const auto* ignored = mapping.Find("ignored");
+                    if (!ignored || (!ignored->BoolOr() && ignored->NumberOr() == 0)) {
+                        routed = string_property(mapping, "to_button_id");
+                        break;
+                    }
+                }
+        if (routed.empty() || (routed != next && routed != previous))
             continue;
         auto& current = cycler_pages.try_emplace(control.path, control.cycle_page).first->second;
         const auto page = current % control.cycle_pages;
-        current = action == next ? (page + 1) % control.cycle_pages
+        current = routed == next ? (page + 1) % control.cycle_pages
                                  : (page == 0 ? control.cycle_pages - 1 : page - 1);
     }
+}
+
+std::vector<std::string> widget_state::wheel_action(const frame& scene, std::string_view action,
+                                                    input_mode mode) {
+    std::vector<std::string> emitted;
+    const bool iterate = wheel_supports_iteration(mode);
+    if (action.empty() || (!iterate && mode != input_mode::gamepad))
+        return emitted;
+    const auto modal = modal_boundary(scene);
+    for (std::size_t i = 0; i < scene.controls.size(); ++i) {
+        const auto& node = scene.controls[i];
+        if (node.type != "selection_wheel" || !node.enabled || !within(scene, i, modal))
+            continue;
+        const auto count = wheel_slice_count(node.properties);
+        const auto selection = wheel_selections.find(node.path);
+        const auto current = selection == wheel_selections.end() || selection->second >= count
+                                 ? node.wheel_slice
+                                 : selection->second;
+        const auto left = string_property(node.properties, "iterate_left_button_name");
+        const auto right = string_property(node.properties, "iterate_right_button_name");
+        const auto input = properties.find(node.path);
+        const bool focused = input != properties.end() && input->second.contains("#focused");
+        const auto routed = action == left || action == right ? std::string(action)
+                                                              : named_mapping(node, action, mode, focused);
+        if (routed.empty())
+            continue;
+        int next = current;
+        const char* response = "hover_button_name";
+        if (iterate && (routed == left || routed == right)) {
+            next = wheel_step(current, count, routed == right);
+            if (next == current)
+                continue;
+        } else {
+            constexpr std::string_view prefix = "button.select_";
+            if (!routed.starts_with(prefix))
+                continue;
+            const auto name = std::string_view(routed).substr(prefix.size());
+            const auto state = std::find(node.wheel_states.rbegin(), node.wheel_states.rend(), name);
+            if (state == node.wheel_states.rend())
+                continue;
+            if (mode != input_mode::gamepad || current < 0)
+                next = static_cast<int>(state.base() - node.wheel_states.begin()) - 2;
+            if (next >= count)
+                continue;
+            response = "select_button_name";
+        }
+        wheel_selections.insert_or_assign(node.path, next);
+        if (auto name = string_property(node.properties, response); !name.empty())
+            emitted.push_back(std::move(name));
+    }
+    return emitted;
 }
 
 void widget_state::set(std::string_view path, std::string_view key, value data) {
@@ -257,6 +343,14 @@ std::vector<binding_write> widget_state::apply(const frame& scene, const input_e
                 writes.push_back(std::move(*binding));
         }
     };
+    if (node && node->type == "selection_wheel" && event.property == "#hover_slice" &&
+        event.data.IsInteger() && (event.phase == input_phase::change || event.phase == input_phase::activate)) {
+        const auto slice = static_cast<int>(std::clamp(event.data.IntegerOr(-1), std::int64_t{-1}, std::int64_t{16384}));
+        if (slice < wheel_slice_count(node->properties)) {
+            wheel_selections.insert_or_assign(node->path, slice);
+            set(node->path, "#hover_slice", value(slice));
+        }
+    }
     switch (event.phase) {
     case input_phase::focus:
         mark("#focused", true);

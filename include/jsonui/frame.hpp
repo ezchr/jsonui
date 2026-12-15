@@ -48,6 +48,8 @@ struct control {
     float scroll_max = 0;
     std::vector<value> binding_specs;
     std::size_t cycle_page = 0, cycle_pages = 0;
+    int wheel_slice = -1;
+    std::vector<std::string> wheel_states;
     std::optional<float> slider_progress_ratio;
     std::optional<std::array<float, 4>> nine_slice_override;
 };
@@ -71,6 +73,7 @@ struct frame {
     std::vector<control> controls;
     std::vector<draw_command> draws;
     std::size_t revision = 0;
+    input_mode mode = input_mode::keyboard_mouse;
     const control* hit_test(float x, float y) const noexcept;
 };
 }

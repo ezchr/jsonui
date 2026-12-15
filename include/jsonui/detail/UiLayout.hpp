@@ -227,6 +227,8 @@ struct UiServices {
     std::function<std::optional<texture_asset>(std::string_view, std::string_view)> textureAsset;
     std::function<std::shared_ptr<Node>(const DeferredFactory&, const Vars&)> specializedFactoryTemplate;
     const std::unordered_map<std::string, std::size_t>* cyclerPages = nullptr;
+    const std::unordered_map<std::string, int>* wheelSelections = nullptr;
+    std::unordered_set<std::string>* controlDiagnostics = nullptr;
     std::function<std::string(const std::string& key)> localize;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
@@ -297,6 +299,9 @@ struct LNode {
     std::unique_ptr<NodeMemo> memo;
     std::string type;
     std::size_t cyclePage = 0, cyclePages = 0;
+    int pageIndicatorSlot = -1;
+    int wheelSlice = -1;
+    std::vector<std::string> wheelStates;
     bool IsImage() const { return type == "image" || type == "image_cycler"; }
     bool IsLabel() const { return type == "label" || type == "label_cycler"; }
     std::string id;

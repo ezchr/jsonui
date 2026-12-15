@@ -441,8 +441,8 @@ class Builder {
                 }
                 continue;
             }
-            substituted.As<json::Value::Object>().emplace_back(*k,
-                                                               Sub(*v, vars, &report.unresolvedVariables));
+            auto resolved = *k == "state_controls" ? *v : Sub(*v, vars, &report.unresolvedVariables);
+            substituted.As<json::Value::Object>().emplace_back(*k, std::move(resolved));
         }
         const auto* type = substituted.Find("type");
         const auto* renderer = substituted.Find("renderer");
@@ -482,6 +482,9 @@ class Builder {
             node->type = "panel";
         }
 
+        if (auto* states = node->props.Find("state_controls"))
+            *states = node->type == "selection_wheel" ? WheelStates(*states, vars)
+                                                      : Sub(*states, vars, &report.unresolvedVariables);
         for (const json::Value* b : bindingList) {
             node->bindings.push_back(Sub(*b, vars, &report.unresolvedVariables));
             node->bindingSignatures.push_back(node->bindings.back().Dump());
@@ -664,6 +667,54 @@ class Builder {
                 list.push_back({member.first, &member.second, ns});
             }
         }
+    }
+
+    json::Value WheelStates(const json::Value& authored, const Vars& vars) {
+        const VarScope outer{vars, &globals};
+        const auto* list = &authored;
+        for (int level = 0; level < 16 && list && list->IsString() && list->StringOrEmpty().starts_with('$'); ++level)
+            list = outer.Find(list->StringOrEmpty());
+        if (!list || !list->IsArray())
+            return Sub(authored, vars, &report.unresolvedVariables);
+        auto states = json::Value::MakeArray();
+        for (const auto& state : list->ArrayOrEmpty()) {
+            if (!state.IsObject())
+                continue;
+            if (const auto* ignored = state.Find("ignored")) {
+                const auto flag = Sub(*ignored, vars, &report.unresolvedVariables);
+                if (Truthy(flag))
+                    continue;
+            }
+            Vars local = vars;
+            for (const auto& [key, declared] : state.ObjectOrEmpty())
+                if (key.starts_with('$') && !declared.IsNull())
+                    AssignVariable(local, key, declared);
+            if (const auto* conditional = state.Find("variables")) {
+                const auto entries = conditional->IsArray() ? std::span<const json::Value>(conditional->ArrayOrEmpty())
+                                                            : std::span<const json::Value>(conditional, 1);
+                for (const auto& entry : entries) {
+                    const auto* requiresValue = entry.Find("requires");
+                    if (!requiresValue)
+                        continue;
+                    auto condition = Sub(*requiresValue, local, &report.unresolvedVariables);
+                    if (condition.IsString() && IsExpression(condition.StringOrEmpty())) {
+                        json::Value result;
+                        if (!EvalExpression(condition.StringOrEmpty(), {}, result))
+                            continue;
+                        condition = std::move(result);
+                    }
+                    if (Truthy(condition))
+                        for (const auto& [key, declared] : entry.ObjectOrEmpty())
+                            if (key.starts_with('$'))
+                                AssignVariable(local, key, declared);
+                }
+            }
+            auto resolved = json::Value::MakeObject();
+            if (const auto* name = state.Find("control_name"))
+                resolved.Set("control_name", Sub(*name, local, &report.unresolvedVariables));
+            states.Push(std::move(resolved));
+        }
+        return states;
     }
 
     std::unique_ptr<Node> BuildTemplate(const std::string& key, const Vars& vars,

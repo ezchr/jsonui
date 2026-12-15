@@ -18,6 +18,11 @@
 
 namespace jsonui::engine::layout {
 void Evaluator::GridDimensions(const LNode& n, int& cols, int& rows) const {
+    if (n.type == "grid_page_indicator") {
+        cols = static_cast<int>(n.cyclePages);
+        rows = 1;
+        return;
+    }
     cols = rows = n.src && n.src->gridTemplate ? 0 : 1;
     const auto dimension = [](const json::Value& v) {
         const double n = v.NumberOr(0);
@@ -156,6 +161,8 @@ void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fil
                         tw = asset->metadata.baseW > 0 ? asset->metadata.baseW : asset->width;
                         th = asset->metadata.baseH > 0 ? asset->metadata.baseH : asset->height;
                     }
+                } else if (services.textureSize) {
+                    services.textureSize(tex, tw, th);
                 }
                 if (imageSizes.size() < 4096)
                     imageSizes.emplace(std::move(key), std::pair{tw, th});
@@ -272,6 +279,12 @@ void Evaluator::ClampSize(const LNode& n, float pw, float ph, float& w, float& h
 
 void Evaluator::MeasureChildren(LNode& n, std::vector<LNode*>& live, float w, float h, bool isStack,
                                 bool vertical, bool isGrid) {
+    if (n.type == "grid_page_indicator" && n.cyclePages && Known(w)) {
+        const float share = w / static_cast<float>(n.cyclePages);
+        for (auto* child : live)
+            Measure(*child, share, h, share, kUnknown, kUnknown, kUnknown);
+        return;
+    }
     std::vector<LNode*> fixed, fills;
     fixed.reserve(live.size());
     for (LNode* k : live) {
@@ -335,6 +348,8 @@ void Evaluator::GridShape(const LNode& n, const std::vector<LNode*>& live, float
         return;
     }
     GridDimensions(n, cols, rows);
+    if (n.type == "grid_page_indicator")
+        return;
     const std::string rescale = n.Str("grid_rescaling_type");
     if ((rescale != "horizontal" && rescale != "vertical") || live.empty())
         return;
@@ -367,6 +382,11 @@ bool Evaluator::GridCell(const LNode& grid, const LNode& child, size_t index, in
                          size_t& row) {
     if (cols == 0 || rows == 0)
         return false;
+    if (child.pageIndicatorSlot >= 0) {
+        col = static_cast<std::size_t>(child.pageIndicatorSlot);
+        row = 0;
+        return col < static_cast<std::size_t>(cols);
+    }
     if (const auto* p = child.Get("grid_position"); p && p->IsArray() && p->ArrayOrEmpty().size() >= 2) {
         const double c = p->ArrayOrEmpty()[0].NumberOr(-1), r = p->ArrayOrEmpty()[1].NumberOr(-1);
 
@@ -414,6 +434,10 @@ void Evaluator::GridMetrics(LNode& n, const std::vector<LNode*>& live, float ava
         colWidth[c] = std::max(colWidth[c], live[i]->w);
         rowHeight[r] = std::max(rowHeight[r], live[i]->h);
         hasPositioned |= live[i]->Get("grid_position") != nullptr;
+    }
+    if (n.type == "grid_page_indicator" && cols > 0) {
+        std::ranges::fill(colWidth, Known(availW) ? availW / static_cast<float>(cols) : cellW);
+        return;
     }
     if (hasPositioned) {
         for (float& w : colWidth)

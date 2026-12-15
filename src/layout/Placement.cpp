@@ -27,7 +27,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.measureInputs = inputs;
     n.dependsW = n.dependsH = false;
     const bool isStack = n.type == "stack_panel";
-    const bool isGrid = n.type == "grid";
+    const bool isGrid = n.type == "grid" || n.type == "grid_page_indicator";
     const auto fit = fittedGrids.find(&n);
     const bool fitted = fit != fittedGrids.end();
 
@@ -301,7 +301,7 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
             }
             Place(*k, ax + k->x, ay + k->y);
         }
-    } else if (n.type == "grid") {
+    } else if (n.type == "grid" || n.type == "grid_page_indicator") {
         PlaceGrid(n, live, ax, ay);
     } else {
         for (LNode* k : live) {
@@ -316,7 +316,140 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
     }
 }
 
-void Evaluator::FitScrollbars(LNode& node) {
+void Evaluator::LayoutTooltips(LNode& root, float width, float height) {
+    const auto hasTrigger = [](const auto& self, const LNode& node) -> bool {
+        return node.type == "tooltip_trigger" || std::ranges::any_of(node.kids, [&](const auto& child) {
+            return self(self, *child);
+        });
+    };
+    if (!hasTrigger(hasTrigger, root))
+        return;
+    struct Trigger {
+        LNode* node;
+        bool active;
+    };
+
+    std::vector<Trigger> triggers;
+    std::unordered_map<LNode*, LNode*> parents;
+    const auto visit = [](const auto& self, LNode& node, LNode* parent, bool visible,
+                          const auto& callback) -> void {
+        visible = visible && node.visible && node.paint;
+        callback(node, parent, visible);
+        for (auto& child : node.kids)
+            self(self, *child, &node, visible, callback);
+    };
+    visit(visit, root, nullptr, true, [&](LNode& node, LNode* parent, bool visible) {
+        parents.emplace(&node, parent);
+        if (node.type == "tooltip_trigger") {
+            const auto state = [&](const char* name) {
+                const auto* value = node.bag.Find(name);
+                return value && Truthy(*value);
+            };
+            triggers.push_back({&node, visible && node.enabled && (state("#hovered") || state("#focused"))});
+        }
+    });
+
+    if (triggers.empty())
+        return;
+
+    const auto find = [&](LNode& trigger, const char* property) -> LNode* {
+        const auto name = trigger.Str(property);
+        if (name.empty())
+            return nullptr;
+        const auto search = [&](const auto& self, LNode& node, const LNode* skip) -> LNode* {
+            if (&node == skip)
+                return nullptr;
+            if (node.id == name)
+                return &node;
+            for (auto& child : node.kids)
+                if (auto* found = self(self, *child, skip))
+                    return found;
+            return nullptr;
+        };
+        LNode* visited = nullptr;
+        for (auto* scope = &trigger; scope; scope = parents.at(scope)) {
+            if (auto* found = search(search, *scope, visited))
+                return found;
+            visited = scope;
+        }
+        return nullptr;
+    };
+    const auto measure = [&] {
+        Measure(root, width, height, kUnknown, kUnknown, kUnknown, kUnknown, true);
+    };
+    const auto setVisible = [&](LNode& node, bool visible) {
+        if (node.visible == visible)
+            return;
+        node.visible = visible;
+        for (auto* ancestor = parents.at(&node); ancestor; ancestor = parents.at(ancestor))
+            ancestor->measured = false;
+    };
+
+    struct Popup {
+        std::string top, bottom, area;
+    };
+
+    std::vector<Popup> active;
+    std::unordered_set<std::string> popups;
+    std::unordered_set<std::string> visible;
+    for (const auto& trigger : triggers) {
+        auto* top = find(*trigger.node, "tooltip_top_content_control");
+        auto* bottom = find(*trigger.node, "tooltip_bottom_content_control");
+        if (top)
+            popups.insert(top->instanceKey);
+        if (bottom)
+            popups.insert(bottom->instanceKey);
+        if (trigger.active && top)
+            if (auto* area = find(*trigger.node, "tooltip_area")) {
+                active.push_back(
+                    {top->instanceKey, bottom ? bottom->instanceKey : std::string{}, area->instanceKey});
+                visible.insert(top->instanceKey);
+            }
+    }
+
+    for (const auto& [node, parent] : parents)
+        if (popups.contains(node->instanceKey))
+            setVisible(*node, visible.contains(node->instanceKey));
+
+    if (!active.empty()) {
+        measure();
+        // The provisional layout may fit new grid cells or hide lower-priority controls.
+        // Use instance keys through measurement and restore the authored visibility after the probe.
+        std::unordered_set<std::string> before;
+        visit(visit, root, nullptr, true, [&](LNode& node, LNode*, bool) {
+            if (node.visible)
+                before.insert(node.instanceKey);
+        });
+        Place(root, 0, 0);
+        FitScrollbars(root, true);
+        std::unordered_map<std::string_view, float> topEdges;
+        parents.clear();
+        visit(visit, root, nullptr, true, [&](LNode& node, LNode* parent, bool placed) {
+            parents.emplace(&node, parent);
+            if (placed)
+                topEdges.emplace(node.instanceKey, node.ay);
+        });
+        visible.clear();
+        for (const auto& popup : active) {
+            const auto top = topEdges.find(popup.top), area = topEdges.find(popup.area);
+            if (top == topEdges.end())
+                continue;
+            if (area != topEdges.end() && top->second >= area->second)
+                visible.insert(popup.top);
+            else if (!popup.bottom.empty())
+                visible.insert(popup.bottom);
+        }
+        for (const auto& [node, parent] : parents) {
+            if (popups.contains(node->instanceKey))
+                setVisible(*node, visible.contains(node->instanceKey));
+            else if (!node->visible && before.contains(node->instanceKey))
+                node->visible = true;
+        }
+    }
+    measure();
+}
+
+void Evaluator::FitScrollbars(LNode& node, bool provisional) {
     if (!node.visible)
         return;
     if (node.type == "scroll_view") {
@@ -381,7 +514,7 @@ void Evaluator::FitScrollbars(LNode& node) {
             }
             if (toEnd)
                 requested = range;
-            if (services.scrollWrites) {
+            if (!provisional && services.scrollWrites) {
                 (*services.scrollWrites)["\x01range:" + node.instanceKey] = range;
                 if (toEnd)
                     (*services.scrollWrites)[node.instanceKey] = range;
@@ -398,7 +531,7 @@ void Evaluator::FitScrollbars(LNode& node) {
             }
 
             // The bar and track are only shown while there is something to scroll.
-            if (range <= 0 && !node.Bool("scrollbar_always_visible", false)) {
+            if (!provisional && range <= 0 && !node.Bool("scrollbar_always_visible", false)) {
                 const auto panel = node.Str("scroll_box_and_track_panel");
                 const auto hide = [&](const auto& self, LNode& parent) -> void {
                     for (auto& child : parent.kids) {
@@ -433,7 +566,7 @@ void Evaluator::FitScrollbars(LNode& node) {
         }
     }
     for (auto& child : node.kids)
-        FitScrollbars(*child);
+        FitScrollbars(*child, provisional);
 }
 
 }

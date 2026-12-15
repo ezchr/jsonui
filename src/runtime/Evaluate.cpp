@@ -1,4 +1,5 @@
 #include "jsonui/detail/LabelText.hpp"
+#include "jsonui/detail/SelectionWheel.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
 #include "jsonui/detail/layout/BindingOrder.hpp"
@@ -142,6 +143,53 @@ void Evaluator::ResolveCycler(LNode& n) {
     }
 }
 
+void Evaluator::ResolveWheelStates(LNode& wheel, const Vars* vars) const {
+    const auto* states = wheel.Get("state_controls");
+    if (!states)
+        return;
+    if (!states->IsArray()) {
+        if (services.controlDiagnostics)
+            services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                                ": state_controls must be an array");
+        return;
+    }
+    std::vector<LNode*> queue{&wheel};
+    std::unordered_map<std::string_view, LNode*> byName;
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        auto* node = queue[i];
+        byName.try_emplace(node->id, node);
+        for (auto& child : node->kids)
+            queue.push_back(child.get());
+    }
+    for (const auto& state : states->ArrayOrEmpty()) {
+        const auto* name = state.Find("control_name");
+        if (!name)
+            continue;
+        const auto resolved = ResolveValue(wheel, *name, vars);
+        if (resolved.IsNull())
+            continue;
+        if (!resolved.IsString()) {
+            if (services.controlDiagnostics)
+                services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                           ": state_controls.control_name must be a string");
+            continue;
+        }
+        if (resolved.StringOrEmpty().empty())
+            continue;
+        const auto art = byName.find(resolved.StringOrEmpty());
+        if (art == byName.end()) {
+            if (services.controlDiagnostics)
+                services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                           ": UI control name could not be resolved: '" + resolved.StringOrEmpty() +
+                                           "' (referenced by control '" + wheel.id + "')");
+            continue;
+        }
+        if (!services.hostWidgetPresentation)
+            art->second->visible = wheel.wheelSlice + 1 == static_cast<int>(wheel.wheelStates.size());
+        wheel.wheelStates.push_back(art->second->id);
+    }
+}
+
 std::unique_ptr<LNode> Evaluator::InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
                                                       const Vars* vars, bool parentVisible,
                                                       std::string_view generatedScope, int index) {
@@ -156,6 +204,73 @@ std::unique_ptr<LNode> Evaluator::InstantiateGridItem(LNode& grid, const std::ve
                        parentVisible && grid.visible, nullptr, false, scope);
 }
 
+void Evaluator::ResolvePageIndicators(LNode& n) {
+    if (pageIndicators.empty())
+        return;
+
+    NameScope scope{activeScope, &n};
+    ScopeGuard guard{activeScope, scope};
+
+    struct RestoreRecording {
+        LNode*& current;
+        LNode* saved;
+        ~RestoreRecording() { current = saved; }
+    } restore{recording, std::exchange(recording, &n)};
+    if (auto pending = pageIndicators.extract(&n); !pending.empty()) {
+        const auto target = n.Str("cycler_manager_size_control_target");
+        const auto findCycler = [&](const auto& self, const LNode& candidate,
+                                    const LNode* skip) -> const LNode* {
+            if (&candidate == skip)
+                return nullptr;
+            if ((candidate.type == "label_cycler" || candidate.type == "image_cycler") &&
+                candidate.id == target)
+                return &candidate;
+            for (const auto& child : candidate.kids)
+                if (const auto* found = self(self, *child, skip))
+                    return found;
+            return nullptr;
+        };
+        const LNode* cycler = nullptr;
+        const LNode* visited = nullptr;
+        for (auto* search = &scope; search && !cycler && !target.empty(); search = search->parent) {
+            cycler = findCycler(findCycler, *search->owner, visited);
+            visited = search->owner;
+        }
+        if (cycler) {
+            n.cyclePage = cycler->cyclePage;
+            n.cyclePages = std::min<std::size_t>(cycler->cyclePages, 16384);
+            const auto current = n.Str("grid_item_when_current");
+            const auto other = n.Str("grid_item_when_not_current");
+            const auto presentPage = [&](const auto& self, LNode& part, bool selected, int& matches) -> void {
+                if ((!current.empty() && part.id == current) || (!other.empty() && part.id == other)) {
+                    part.visible = part.id == current ? selected : !selected;
+                    ++matches;
+                    return;
+                }
+                for (auto& child : part.kids) {
+                    if (matches == 2)
+                        break;
+                    self(self, *child, selected, matches);
+                }
+            };
+            const auto& build = pending.mapped();
+            for (std::size_t i = 0; i < n.cyclePages; ++i) {
+                auto cell = InstantiateGridItem(n, build.collections, &build.variables, build.parentVisible,
+                                                build.generatedScope, static_cast<int>(i));
+                if (!cell)
+                    continue;
+                cell->pageIndicatorSlot = static_cast<int>(i);
+                int matches = 0;
+                presentPage(presentPage, *cell, i == n.cyclePage, matches);
+                n.kids.push_back(std::move(cell));
+            }
+        }
+    }
+
+    for (auto& child : n.kids)
+        ResolvePageIndicators(*child);
+}
+
 void Evaluator::ForgetSubtree(const LNode& child) {
     for (const auto& descendant : child.kids)
         ForgetSubtree(*descendant);
@@ -163,6 +278,7 @@ void Evaluator::ForgetSubtree(const LNode& child) {
         for (const auto& descendant : output.mapped().children)
             ForgetSubtree(*descendant);
     fittedGrids.erase(&child);
+    pageIndicators.erase(&child);
     for (auto* scope = activeScope; scope; scope = scope->parent) {
         std::erase_if(scope->names, [&](const auto& entry) { return entry.second == &child; });
         std::erase_if(scope->direct, [&](const auto& entry) { return entry.second == &child; });
@@ -236,6 +352,7 @@ void Evaluator::FitGridChildren(LNode& grid, FittedGrid& fit, float width, float
                                         fit.generatedScope, static_cast<int>(fit.count));
         if (!item)
             return false;
+        ResolvePageIndicators(*item);
         if (!services.hostWidgetPresentation)
             ApplyWidgetVisuals(*item);
         grid.kids.insert(grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + fit.count), std::move(item));
@@ -560,6 +677,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     }
     n->visible = visible;
     ResolveCycler(*n);
+    if (n->type == "selection_wheel" && !n->bag.Find("#hover_slice"))
+        n->bag.Set("#hover_slice", json::Value(-1));
     if (services.anim) {
         const detail::hashed_view key(n->instanceKey);
         if (n->memo)
@@ -745,7 +864,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->visible = nowVisible;
     }
 
-    if (node.gridTemplate) {
+    if (node.gridTemplate && n->type == "grid_page_indicator") {
+        Volatile();
+        pageIndicators.emplace(n.get(), PageIndicator{collections, FlattenVars(vars), std::string(generatedScope),
+                                                       parentVisible});
+    } else if (node.gridTemplate) {
         int cols = 0, rows = 0;
         GridDimensions(*n, cols, rows);
         const auto collection = n->Str("collection_name");
@@ -957,6 +1080,18 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         }
     }
     AttachSiblingFactoryOutputs(*n);
+    if (n->type == "selection_wheel") {
+        Volatile();
+        const auto count = jsonui::detail::wheel_slice_count(n->p);
+        n->wheelSlice = jsonui::detail::wheel_initial_slice(n->p, count);
+        if (services.wheelSelections)
+            if (const auto found = services.wheelSelections->find(n->instanceKey);
+                found != services.wheelSelections->end())
+                n->wheelSlice = found->second;
+        if (!n->enabled || n->wheelSlice < 0 || n->wheelSlice >= count)
+            n->wheelSlice = -1;
+        ResolveWheelStates(*n, vars);
+    }
     return finish();
 }
 }
@@ -1000,6 +1135,8 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     if (previous)
         evaluator.PrepareReuse(*previous);
     auto tree = evaluator.Instantiate(root, {}, nullptr, 0, 1.0f);
+    if (tree)
+        evaluator.ResolvePageIndicators(*tree);
     if (reused)
         *reused = evaluator.reused;
     if (AnimHost* host = services.anim)
@@ -1054,6 +1191,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     }
     evaluator.Measure(*tree, guiW, guiH, layout::kUnknown, layout::kUnknown, layout::kUnknown,
                       layout::kUnknown, true);
+    evaluator.LayoutTooltips(*tree, guiW, guiH);
     tree->w = guiW;
     tree->h = guiH;
     evaluator.Place(*tree, 0, 0);

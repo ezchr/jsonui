@@ -714,10 +714,17 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
 
         const bool literalClipEvent = key == "clip_state_change_event" && v.IsString() &&
                                       v.StringOrEmpty().starts_with('#');
-        const bool dynamic = !literalClipEvent && Dynamic(v);
+        const bool buttonMappings = key == "button_mappings";
+        const bool dynamic = (!literalClipEvent && Dynamic(v)) || buttonMappings;
         if (dynamicOnly && !dynamic)
             continue;
         auto resolved = dynamic ? ResolveValue(n, v, vars) : v;
+        if (buttonMappings && resolved.IsArray())
+            for (auto& mapping : resolved.As<json::Value::Array>())
+                if (auto* fields = mapping.GetIf<json::Value::Object>())
+                    for (auto& [field, value] : *fields)
+                        if (Dynamic(value))
+                            value = ResolveValue(n, value, vars);
         if (dynamicOnly)
             n.p.Set(key, std::move(resolved));
         else

@@ -204,6 +204,17 @@ rect clipped_bounds(const control& node) noexcept {
             std::max(0.f, std::min(a.y + a.height, b.y + b.height) - y)};
 }
 
+bool pointer_target(const control& node) noexcept {
+    const auto& type = node.type;
+    return type == "button" || type == "toggle" || type == "slider" || type == "edit_box" ||
+           type == "input_panel" || type == "scroll_view" || type == "dropdown" || type == "slider_box" ||
+           type == "tooltip_trigger" || type == "selection_wheel" || node.scroll_track.height > 0;
+}
+
+bool transparent_tooltip(const control& node) noexcept {
+    return node.type == "tooltip_trigger" && !flag(node, "consume_hover_events", true);
+}
+
 std::size_t modal_boundary(const frame& scene) noexcept {
     std::size_t result = no_control;
     for (std::size_t i = 0; i < scene.controls.size(); ++i) {

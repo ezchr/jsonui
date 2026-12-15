@@ -8,6 +8,8 @@ namespace jsonui::detail {
 std::size_t parent_of(const frame& scene, std::size_t index) noexcept;
 bool within(const frame& scene, std::size_t index, std::size_t ancestor) noexcept;
 rect clipped_bounds(const control& node) noexcept;
+bool pointer_target(const control& node) noexcept;
+bool transparent_tooltip(const control& node) noexcept;
 std::size_t modal_boundary(const frame& scene) noexcept;
 bool focusable(const control& node) noexcept;
 bool focusable(const frame& scene, std::size_t index, std::size_t boundary) noexcept;

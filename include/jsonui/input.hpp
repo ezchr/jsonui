@@ -70,6 +70,7 @@ class input_router {
     std::vector<input_event> release(const frame& scene, int pointer, float x, float y);
     std::vector<input_event> cancel(int pointer);
     std::vector<input_event> navigate(const frame& scene, focus_direction direction);
+    std::vector<input_event> analog(const frame& scene, float x, float y);
     std::vector<input_event> activate(const frame& scene);
     std::vector<input_event> text(const frame& scene, std::string_view text);
     std::vector<input_event> backspace(const frame& scene);
@@ -96,7 +97,7 @@ class input_router {
   private:
     std::string focus_;
     std::string editing_;
-    std::string hover_;
+    std::vector<input_event> hover_;
     std::unordered_map<std::string, std::string> remembered_;
 
     enum class capture_kind { button, slider, scrollbar, pan };

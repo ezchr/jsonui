@@ -138,6 +138,8 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
     control.nine_slice_override = n.nineSliceOverride;
     control.cycle_page = n.cyclePage;
     control.cycle_pages = n.cyclePages;
+    control.wheel_slice = n.wheelSlice;
+    control.wheel_states = n.wheelStates;
     control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
     control.scroll_max = n.scrollMax;
     if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
@@ -225,6 +227,7 @@ struct screen::impl {
     std::shared_ptr<assets> resources;
     std::shared_ptr<const font_system> fonts;
     float gui_scale = 1;
+    input_mode mode = input_mode::keyboard_mouse;
     std::unordered_map<std::string, float> scroll_ranges;
     std::vector<sound_event> sounds;
     engine::AnimHost anim;
@@ -519,6 +522,14 @@ void screen::set_gui_scale(float scale) {
     }
 }
 
+bool screen::set_input_mode(input_mode mode) {
+    if (p->mode == mode)
+        return false;
+    p->mode = mode;
+    p->dirty = true;
+    return true;
+}
+
 void screen::set_services(services svc) {
     p->svc = std::move(svc);
     p->dirty = true;
@@ -536,6 +547,9 @@ void screen::fire(std::string_view event) {
     evaluate_pending_sheet_updates();
     p->widgets.cycle(p->output, event);
     p->anim.Fire(std::string(event));
+    for (const auto& action : p->widgets.wheel_action(p->output, event, p->mode))
+        if (action != event)
+            p->anim.Fire(action);
     p->dirty = true;
 }
 
@@ -633,6 +647,9 @@ void screen::apply_input(const std::vector<input_event>& events) {
             !event.action.empty()) {
             p->widgets.cycle(p->output, event.action);
             p->anim.Fire(event.action);
+            for (const auto& action : p->widgets.wheel_action(p->output, event.action, p->mode))
+                if (action != event.action)
+                    p->anim.Fire(action);
         }
         if (event.phase == input_phase::activate && p->sounds.size() < 256) {
             for (const auto& c : p->output.controls) {
@@ -701,6 +718,7 @@ const frame& screen::layout(extent viewport) {
         svc.fonts = p->fonts;
     svc.guiScale = p->gui_scale;
     svc.cyclerPages = &p->widgets.cycler_pages;
+    svc.wheelSelections = &p->widgets.wheel_selections;
     svc.contentGeneration = p->content_generation;
 
     bindings stateScratch, overrideScratch;
@@ -741,8 +759,13 @@ const frame& screen::layout(extent viewport) {
     if (p->resources) {
         auto res = p->resources;
         if (!svc.textureAsset)
-            svc.textureAsset = [res](std::string_view name, std::string_view provider) {
-                return res->texture(name, provider);
+            svc.textureAsset = [res, host = svc.textureSize](std::string_view name, std::string_view provider)
+                -> std::optional<texture_asset> {
+                if (auto asset = res->texture(name, provider))
+                    return asset;
+                texture_asset supplied;
+                return host && host(std::string(name), supplied.width, supplied.height)
+                           ? std::optional(supplied) : std::nullopt;
             };
         if (!svc.localize)
             svc.localize = [res](const std::string& name) {
@@ -777,6 +800,7 @@ const frame& screen::layout(extent viewport) {
         return engine::CompileFactory(*p->lib, factory, p->report);
     };
     build_report specializedReport;
+    svc.controlDiagnostics = &specializedReport.invalidControls;
     svc.specializedFactoryTemplate = [this, &specializedReport](const engine::DeferredFactory& factory,
                                                                const engine::Vars& vars) {
         return engine::SpecializeFactory(*p->lib, factory, vars, specializedReport);
@@ -790,6 +814,7 @@ const frame& screen::layout(extent viewport) {
     svc.scrollRanges = &p->scroll_ranges;
     svc.scrollWrites = &writes;
     p->output.viewport = viewport;
+    p->output.mode = p->mode;
     p->output.controls.clear();
     p->output.draws.clear();
     // The previous live set views keys in the previous trees, which the cache retains until pruned.
@@ -881,9 +906,7 @@ const control* frame::hit_test(float x, float y) const noexcept {
         if (!detail::within(*this, i, modal) || !c.enabled || !c.bounds.contains(x, y) ||
             !c.clip.contains(x, y))
             continue;
-        if (c.type != "button" && c.type != "toggle" && c.type != "slider" && c.type != "edit_box" &&
-            c.type != "input_panel" && c.type != "scroll_view" && c.type != "dropdown" &&
-            c.type != "slider_box" && c.scroll_track.height <= 0)
+        if (!detail::pointer_target(c) || detail::transparent_tooltip(c))
             continue;
         if (!best || best->layer <= c.layer)
             best = &c;
