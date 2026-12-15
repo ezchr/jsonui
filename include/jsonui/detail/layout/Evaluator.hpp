@@ -22,7 +22,9 @@ class Evaluator {
                                        const Vars* factoryVars, int parentLayer, float inheritedAlpha,
                                        bool parentEnabled = true, bool parentVisible = true,
                                        const char* runtimeName = nullptr, bool artwork = false,
-                                       std::string_view generatedScope = {});
+                                       std::string_view generatedScope = {},
+                                       const LNode* propertyBagOwner = nullptr,
+                                       const Vars* creationProperties = nullptr);
 
     void Measure(LNode& n, float pw, float ph, float fillW, float fillH, float sibW, float sibH,
                  bool viewport = false);
@@ -189,10 +191,19 @@ class Evaluator {
         int limit;
     };
     std::unordered_map<const LNode*, FittedGrid> fittedGrids;
+    struct SiblingFactoryOutput {
+        std::vector<std::unique_ptr<LNode>> children;
+        int maximum;
+        bool front;
+    };
+    std::unordered_map<const LNode*, SiblingFactoryOutput> siblingFactoryOutputs;
+    std::vector<std::shared_ptr<Node>> factoryVariants;
+    void AttachSiblingFactoryOutputs(LNode& owner);
+    void ArrangeFactoryChildren(LNode& owner, std::size_t generated, int maximum, bool front);
     std::unique_ptr<LNode> InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
                                                const Vars* vars, bool parentVisible,
                                                std::string_view generatedScope, int index);
-    void ForgetGridItem(const LNode& child);
+    void ForgetSubtree(const LNode& child);
     void FitGridChildren(LNode& grid, FittedGrid& fit, float width, float height);
 
     static bool StackVertical(const LNode& n);

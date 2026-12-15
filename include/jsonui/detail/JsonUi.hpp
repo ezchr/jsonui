@@ -140,6 +140,17 @@ struct FactoryControl {
     std::shared_ptr<DeferredFactory> deferred;
 };
 
+inline const json::Value* FactoryConfig(const json::Value& properties, std::string_view type) {
+    if (type == "factory") {
+        const auto* name = properties.Find("control_name");
+        const auto* ids = properties.Find("control_ids");
+        if ((name && !name->IsNull()) || (ids && !ids->IsNull()))
+            return &properties;
+    }
+    const auto* config = properties.Find("factory");
+    return config && config->IsObject() ? config : nullptr;
+}
+
 struct Node {
     std::string name;
     std::string path;
@@ -153,6 +164,7 @@ struct Node {
     std::vector<std::unique_ptr<Node>> children;
     std::unique_ptr<Node> gridTemplate;
     std::vector<FactoryControl> factoryControls;
+    std::shared_ptr<const Vars> factoryVariables;
     std::string type;
     std::string ns;
 };
@@ -169,6 +181,8 @@ std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference
                                 BuildReport& report, bool deferFactories = false,
                                 const Vars* screenBindings = nullptr);
 std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report);
+std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
+                                        BuildReport& report);
 
 json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved = nullptr);

@@ -776,6 +776,11 @@ const frame& screen::layout(extent viewport) {
     svc.factoryTemplate = [this](engine::DeferredFactory& factory) {
         return engine::CompileFactory(*p->lib, factory, p->report);
     };
+    build_report specializedReport;
+    svc.specializedFactoryTemplate = [this, &specializedReport](const engine::DeferredFactory& factory,
+                                                               const engine::Vars& vars) {
+        return engine::SpecializeFactory(*p->lib, factory, vars, specializedReport);
+    };
     auto fallback = svc.animDef;
     svc.animDef = [this, fallback](const std::string& name, const std::string& ns) {
         auto v = p->animation(name, ns);
@@ -813,6 +818,10 @@ const frame& screen::layout(extent viewport) {
         p->anim.animating = false;
     }
     p->widgets.prune(previous, p->anim.liveInstances);
+    p->report.structuralBindings.merge(specializedReport.structuralBindings);
+    p->report.missingControls.merge(specializedReport.missingControls);
+    p->report.unresolvedVariables.merge(specializedReport.unresolvedVariables);
+    p->report.invalidControls.merge(specializedReport.invalidControls);
     std::erase_if(p->clipEvents.clipped_controls, [&](const auto& key) {
         return !p->anim.liveInstances.contains(std::string_view(key));
     });

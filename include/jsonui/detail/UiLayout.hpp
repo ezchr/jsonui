@@ -31,6 +31,8 @@ struct FactoryItem {
     int index = -1;
     std::string identity{};
     double age = 0;
+    Vars properties;
+    std::string name;
 };
 
 class UiData {
@@ -217,6 +219,7 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
     std::function<std::optional<texture_asset>(std::string_view, std::string_view)> textureAsset;
+    std::function<std::shared_ptr<Node>(const DeferredFactory&, const Vars&)> specializedFactoryTemplate;
     const std::unordered_map<std::string, std::size_t>* cyclerPages = nullptr;
     std::function<std::string(const std::string& key)> localize;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
@@ -284,6 +287,7 @@ struct NodeMemo {
 
 struct LNode {
     const Node* src = nullptr;
+    std::shared_ptr<const Node> ownedSource;
     std::unique_ptr<NodeMemo> memo;
     std::string type;
     std::size_t cyclePage = 0, cyclePages = 0;
@@ -302,6 +306,7 @@ struct LNode {
     json::Value bag = json::Value::MakeObject();
     // Child-bag entries are separate from private properties and shared through unchanged branches.
     std::shared_ptr<const json::Value> childBag;
+    std::shared_ptr<const Vars> descendantCreationProperties;
 
     std::vector<std::string> defaultKeys;
     json::Value p = json::Value::MakeObject();
