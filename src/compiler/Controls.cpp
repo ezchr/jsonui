@@ -540,11 +540,12 @@ class Builder {
 
         if (updateTemplateNamespace)
             templateNamespace = defNs;
+        std::string gridTemplateKey;
         if (node->type == "grid" || node->type == "grid_page_indicator") {
             if (const json::Value* tmpl = node->props.Find("grid_item_template");
                 tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
-                node->gridTemplate = BuildTemplate(TemplateKey(tmpl->StringOrEmpty()), vars,
-                                                   node->path, depth + 1);
+                gridTemplateKey = TemplateKey(tmpl->StringOrEmpty());
+                node->gridTemplate = BuildTemplate(gridTemplateKey, vars, node->path, depth + 1);
             }
         }
 
@@ -601,8 +602,16 @@ class Builder {
             const auto* ids = factory->Find("control_ids");
             if (name && name->IsString() && !name->StringOrEmpty().empty() &&
                 !name->StringOrEmpty().ends_with('@')) {
-                if (auto prototype = BuildTemplate(TemplateKey(name->StringOrEmpty()), vars, node->path, depth + 1))
-                    node->factoryControls.emplace_back(std::string(), std::move(prototype));
+                const auto key = TemplateKey(name->StringOrEmpty());
+                const auto* collection = node->props.Find("collection_name");
+                // A collection grid already instantiates each row from its template.
+                const bool repeatsGridTemplate = node->type == "grid" && node->gridTemplate &&
+                                                 collection && !collection->StringOrEmpty().empty() &&
+                                                 key == gridTemplateKey;
+                if (!repeatsGridTemplate) {
+                    if (auto prototype = BuildTemplate(key, vars, node->path, depth + 1))
+                        node->factoryControls.emplace_back(std::string(), std::move(prototype));
+                }
             } else if (ids && ids->IsObject()) {
                 auto copied = std::make_shared<Vars>();
                 if (const auto* names = factory->Find("factory_variables"); names && names->IsArray()) {

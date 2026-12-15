@@ -59,6 +59,10 @@ int main() {
             "maximum_grid_items":5,"grid_item_template":"samples.tile","size":["default",17]},
         "horizontal":{"type":"grid","grid_rescaling_type":"horizontal","grid_fill_direction":"vertical",
             "maximum_grid_items":5,"grid_item_template":"samples.tile","size":[24,"default"]},
+        "shared_template_grid":{"type":"grid","collection_name":"cells","grid_rescaling_type":"horizontal",
+            "grid_item_template":"samples.tile","factory":{"name":"rows","control_name":"@samples.tile"},
+            "bindings":[{"binding_name":"#row_count","binding_name_override":"#collection_length"}]},
+        "shared_template_page":{"type":"screen","controls":[{"grid@samples.shared_template_grid":{}}]},
         "fixed_page":{"type":"screen","controls":[{"grid@samples.fixed":{}}]},
         "empty_page":{"type":"screen","controls":[{"grid@samples.empty":{}}]},
         "vertical_page":{"type":"screen","controls":[{"grid@samples.vertical":{}}]},
@@ -87,6 +91,13 @@ int main() {
         return positions;
     };
     CHECK(tiles(fixed.layout(view)).size() == 4);
+    auto shared = ctx.create_document(gridDocument, "samples.shared_template_page");
+    shared.set_collection("cells", std::vector<bindings>(2));
+    shared.set("#row_count", value(2));
+    const auto& sharedFrame = shared.layout(view);
+    CHECK(tiles(sharedFrame).size() == 2);
+    CHECK(find(sharedFrame, "tile", 0).collection == "cells");
+    CHECK(find(sharedFrame, "tile", 1).collection == "cells");
     const auto setDimensions = [&](int columns, int rows) {
         auto pair = value::MakeArray();
         pair.As<value::Array>() = {value(columns), value(rows)};
