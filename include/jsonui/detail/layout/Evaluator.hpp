@@ -99,6 +99,7 @@ class Evaluator {
     void Record(EvalRead read) const;
     // The control being built depends on something reads cannot capture (animation, other controls).
     void Volatile() const;
+    void SiblingView() const;
     bool Requery(const EvalRead& read) const;
 
     struct PreviousNode {
@@ -250,6 +251,8 @@ class Evaluator {
     float Measure(const std::string& text, float scale, FontKind font) const;
 
     float LineHeight(float scale, FontKind font) const;
+    float FirstLineBox(float scale, FontKind font, float padding) const;
+    float LineStep(float scale, FontKind font, float padding) const;
 
     void LayoutText(const std::string& text, float scale, FontKind font, float wrapWidth, int& lines,
                     float& width, bool breakLongWords) const;

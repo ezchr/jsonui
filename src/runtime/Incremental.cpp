@@ -54,6 +54,11 @@ void Evaluator::Volatile() const {
         recording->memo->reusable = false;
 }
 
+void Evaluator::SiblingView() const {
+    if (memoize && recording && recording->memo)
+        recording->memo->siblingView = true;
+}
+
 bool Evaluator::CollectionValue(const std::string& collection, int index, const std::string& binding,
                                 json::Value& out) const {
     const bool found = data.CollectionValue(collection, index, binding, out);
@@ -124,6 +129,12 @@ bool Evaluator::Requery(const EvalRead& read) const {
                read.number;
     case Kind::Destroyed:
         return (services.anim && services.anim->destroyed.contains(read.a)) == read.found;
+    case Kind::Radio: {
+        const auto* selection = services.radioSelection;
+        const auto it = selection ? selection->find(read.a) : decltype(selection->end()){};
+        const bool found = selection && it != selection->end();
+        return found == read.found && (!found || it->second == read.index);
+    }
     }
     return false;
 }
@@ -136,6 +147,17 @@ void Evaluator::MergeVarReads(NodeMemo& into, const NodeMemo& from) {
 
 void Evaluator::Keep(NodeMemo& parent, NodeMemo& child) {
     MergeVarReads(parent, child);
+    for (const auto& [group, start] : child.radioIn)
+        if (std::ranges::find(parent.radioOut, group, &std::pair<std::string, int>::first) ==
+            parent.radioOut.end())
+            parent.radioIn.emplace_back(group, start);
+    for (const auto& [group, end] : child.radioOut) {
+        const auto it = std::ranges::find(parent.radioOut, group, &std::pair<std::string, int>::first);
+        if (it != parent.radioOut.end())
+            it->second = end;
+        else
+            parent.radioOut.emplace_back(group, end);
+    }
     parent.reusable = parent.reusable && child.reusable;
     child.buildRank = parent.nextRank++;
 }
@@ -150,7 +172,7 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
         auto& memo = *n.memo;
         memo.adopted = false;
         memo.nextRank = 0;
-        bool stale = !memo.reusable;
+        bool stale = !memo.reusable || (memo.siblingView && &n == root.get());
         for (auto& kid : n.kids)
             stale = (kid && kid->memo ? self(self, *kid) : true) || stale;
         if (!stale)
@@ -158,6 +180,11 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
                 return Requery(read);
             });
         memo.stale = stale;
+        // A sibling-scope view dependency is valid only while the parent's subtree is unchanged.
+        if (stale)
+            for (auto& kid : n.kids)
+                if (kid && kid->memo && kid->memo->siblingView)
+                    kid->memo->stale = true;
         return stale;
     };
     visit(visit, *root);
@@ -191,7 +218,8 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
     // When this control is rebuilt, its children can still be reused: make them findable.
     const auto rebuild = [&]() -> std::unique_ptr<LNode> {
         for (std::size_t i = 0; i < candidate->kids.size(); ++i)
-            if (auto* kid = candidate->kids[i].get(); kid && kid->memo && !kid->memo->stale)
+            if (auto* kid = candidate->kids[i].get();
+                kid && kid->memo && !kid->memo->stale && !kid->memo->siblingView)
                 previous[kid->instanceKey].push_back(PreviousNode{kid, candidate, i});
         return nullptr;
     };
@@ -223,6 +251,12 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
     });
     if (!sameVars)
         return rebuild();
+    // Radio toggles inside keep their indices only if every group counter starts where it did.
+    for (const auto& [group, start] : memo.radioIn) {
+        const auto it = radioIndices.find(group);
+        if ((it != radioIndices.end() ? it->second : 0) != start)
+            return rebuild();
+    }
     std::unique_ptr<LNode>& slot = parent ? parent->kids[index] : *previousRoot;
     if (slot.get() != candidate)
         return nullptr;
@@ -233,6 +267,8 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
     // The caller pushed a name scope for the control it was about to build; the reused subtree
     // registers its names in the scope above it, exactly where the rebuilt control would have.
     Adopt(*reusedNode, activeScope ? activeScope->parent : nullptr);
+    for (const auto& [group, end] : reusedNode->memo->radioOut)
+        radioIndices[group] = end;
     return reusedNode;
 }
 
