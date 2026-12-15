@@ -501,13 +501,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     for (const json::Value& b : node.bindings) {
         if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
             continue;
-        const json::Value* sc = b.Find("source_control_name");
-        Volatile(); // the value comes from another control
-        if (sc && sc->IsString() && !sc->StringOrEmpty().empty() &&
-            ControlName(sc->StringOrEmpty()) != n->id &&
-            !FindControl(ControlName(sc->StringOrEmpty()),
-                         b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope")),
-                         b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope"))))
+        Volatile(); // view subscriptions depend on the constructed tree
+        if (!FindViewSource(*n, b, vars))
             deferredView = true;
     }
     const auto applyOverrides = [&] {
@@ -712,13 +707,19 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             entry->second = ChildBindingOrder(node);
         return entry->second;
     }();
+    if (!order.empty())
+        scope.pendingChildren.resize(childCount);
     if (order.empty()) {
         for (std::size_t i = 0; i < childCount; ++i)
             addKid(buildGridChild(*node.children[i], i));
     } else {
         std::vector<std::unique_ptr<LNode>> built(childCount);
-        for (const auto index : order)
+        for (const auto index : order) {
+            scope.childIndex = index;
             built[index] = buildGridChild(*node.children[index], index);
+            scope.pendingChildren[index] = built[index].get();
+        }
+        scope.pendingChildren.clear();
         for (auto& child : built)
             addKid(std::move(child));
     }

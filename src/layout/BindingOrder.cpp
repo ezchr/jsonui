@@ -1,5 +1,6 @@
 #include "jsonui/detail/layout/BindingOrder.hpp"
 #include "jsonui/detail/JsonUi.hpp"
+#include "jsonui/detail/UiExpr.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -18,7 +19,12 @@ std::string Property(const json::Value& binding, const char* key) {
 }
 
 std::string SourceName(const json::Value& binding) {
-    const auto name = Property(binding, "source_control_name");
+    auto name = Property(binding, "source_control_name");
+    if (IsExpression(name) && name.find_first_of("#$") == std::string::npos) {
+        json::Value resolved;
+        if (EvalExpression(name, {}, resolved))
+            name = resolved.StringOr("");
+    }
     const auto first = name.find_first_not_of(" ('\"\t");
     if (first == std::string::npos)
         return {};
@@ -36,6 +42,8 @@ bool IsView(const json::Value& binding) {
 }
 
 bool Gated(const json::Value& binding) {
+    if (IsView(binding) || Property(binding, "binding_type") == "collection_details")
+        return false;
     const auto condition = Property(binding, "binding_condition");
     return condition == "visible" || condition == "always_when_visible" || condition == "visibility_changed";
 }
@@ -84,23 +92,17 @@ void Index(std::unordered_map<std::string, std::size_t>& index, const std::strin
         it->second = ambiguous;
 }
 
-struct Branch {
-    std::unordered_set<std::string> names;
-    std::unordered_set<std::string> references;
-};
-
-void Collect(const Node& node, Branch& branch, bool root) {
-    branch.names.insert(node.name);
+void CollectReferences(const Node& node, std::unordered_set<std::string>& references, bool branchRoot) {
     for (const auto& binding : node.bindings) {
-        if (!IsView(binding) || Flag(binding, "resolve_ancestor_scope") ||
-            (!root && Flag(binding, "resolve_sibling_scope")))
+        const bool sibling = Flag(binding, "resolve_sibling_scope");
+        if (!IsView(binding) || (sibling ? !branchRoot : Flag(binding, "resolve_ancestor_scope")))
             continue;
         const auto source = SourceName(binding);
-        if (!source.empty() && source != node.name)
-            branch.references.insert(source);
+        if (!source.empty())
+            references.insert(source);
     }
     for (const auto& child : node.children)
-        Collect(*child, branch, false);
+        CollectReferences(*child, references, false);
 }
 }
 
@@ -108,33 +110,48 @@ std::vector<std::size_t> ChildBindingOrder(const Node& node) {
     const auto count = node.children.size();
     if (count < 2)
         return {};
-    std::vector<Branch> branches(count);
-    std::unordered_map<std::string, std::size_t> direct, nested;
+    std::vector<std::unordered_set<std::string>> references(count);
     bool hasReferences = false;
     for (std::size_t i = 0; i < count; ++i) {
-        const auto& child = *node.children[i];
-        Index(direct, child.name, i);
-        Collect(child, branches[i], true);
-        hasReferences |= !branches[i].references.empty();
-        for (const auto& name : branches[i].names)
-            Index(nested, name, i);
+        CollectReferences(*node.children[i], references[i], true);
+        hasReferences |= !references[i].empty();
     }
     if (!hasReferences)
         return {};
-    Edges edges(count);
-    for (std::size_t i = 0; i < count; ++i) {
-        for (const auto& name : branches[i].references) {
-            if (branches[i].names.contains(name))
-                continue;
-            auto source = ambiguous;
-            if (const auto it = direct.find(name); it != direct.end())
-                source = it->second;
-            else if (const auto it = nested.find(name); it != nested.end())
-                source = it->second;
-            if (source != ambiguous)
-                Add(edges, i, source);
+
+    struct Sources {
+        std::vector<std::size_t> branches;
+        bool certain = false;
+    };
+
+    struct Candidate {
+        const Node* node;
+        std::size_t branch;
+        bool canBeIgnored;
+    };
+
+    std::unordered_map<std::string, Sources> sources;
+    sources[node.name].certain = true;
+    std::vector<Candidate> queue;
+    for (std::size_t i = 0; i < count; ++i)
+        queue.push_back({node.children[i].get(), i, false});
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        const auto [candidate, branch, ancestorCanBeIgnored] = queue[i];
+        const bool canBeIgnored = ancestorCanBeIgnored || candidate->props.Find("ignored");
+        auto& possible = sources[candidate->name];
+        if (!possible.certain) {
+            possible.branches.push_back(branch);
+            possible.certain = !canBeIgnored;
         }
+        for (const auto& child : candidate->children)
+            queue.push_back({child.get(), branch, canBeIgnored});
     }
+    Edges edges(count);
+    for (std::size_t i = 0; i < count; ++i)
+        for (const auto& name : references[i])
+            if (const auto source = sources.find(name); source != sources.end())
+                for (const auto branch : source->second.branches)
+                    Add(edges, i, branch);
     return Sort(edges);
 }
 

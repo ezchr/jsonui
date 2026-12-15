@@ -525,7 +525,12 @@ void Evaluator::AnchorFraction(const std::string& name, float& fx, float& fy) {
 void Evaluator::AnchorPosition(const LNode& k, float pw, float ph, float& x, float& y) const {
     float ffx, ffy, tfx, tfy;
     AnchorFraction(k.Str("anchor_from"), ffx, ffy);
-    AnchorFraction(k.Str("anchor_to"), tfx, tfy);
+    if (k.anchoredOffset) {
+        tfx = ffx;
+        tfy = ffy;
+    } else {
+        AnchorFraction(k.Str("anchor_to"), tfx, tfy);
+    }
     x = pw * ffx - k.w * tfx;
     y = ph * ffy - k.h * tfy;
 }
@@ -545,14 +550,14 @@ void Evaluator::Offset(const LNode& k, float pw, float ph, float& x, float& y) c
                 (axis == 0 ? x : y) = v;
         }
     }
-    if (k.Bool("use_anchored_offset", false)) {
-        if (const json::Value* v = k.bag.Find("#anchored_offset_value_x"); v && v->IsNumber())
-            x += static_cast<float>(v->NumberOr());
-        if (const json::Value* v = k.bag.Find("#anchored_offset_value_y"); v && v->IsNumber())
-            y += static_cast<float>(v->NumberOr());
+    if (k.anchoredOffset && k.anchoredOffset->relative) {
+        float ax, ay;
+        AnchorFraction(k.Str("anchor_from"), ax, ay);
+        if (ax != .5f)
+            x = (1.f - 2.f * ax) * k.anchoredOffset->fractions[0] * pw;
+        if (ay != .5f)
+            y = (1.f - 2.f * ay) * k.anchoredOffset->fractions[1] * ph;
     }
-    // #offset is a property override, already materialized by ResolveProps. Anchored
-    // offsets above are a separate additive displacement; do not apply #offset again.
 }
 
 }

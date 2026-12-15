@@ -116,12 +116,18 @@ struct AnimHost {
     struct BindingRec {
         json::Value value;
         std::string ownerKey;
-        uint64_t seen = 0, updated = 0;
+        uint64_t seen = 0;
         bool hasValue = false, visible = false, previousVisible = false;
+        bool readOnce = false, delivered = false;
     };
 
     std::unordered_map<std::string, BindingRec> bindingRecs;
     std::unordered_map<std::string, std::array<float, 4>> imageSlices;
+    struct AnchoredOffset {
+        std::array<float, 2> fractions{};
+        bool relative = true;
+    };
+    std::unordered_map<std::string, AnchoredOffset> anchoredOffsets;
     using KeySet = std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>>;
     // Views of the instance keys of the controls in the evaluated tree: valid while that tree lives
     // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
@@ -309,7 +315,9 @@ struct LNode {
     std::shared_ptr<const Vars> descendantCreationProperties;
 
     std::vector<std::string> defaultKeys;
+    std::vector<std::string> gatedBindingTargets;
     json::Value p = json::Value::MakeObject();
+    std::optional<AnimHost::AnchoredOffset> anchoredOffset;
     float x = 0, y = 0, w = 0, h = 0;
     float ax = 0, ay = 0;
 

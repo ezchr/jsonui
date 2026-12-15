@@ -828,6 +828,9 @@ const frame& screen::layout(extent viewport) {
     std::erase_if(p->anim.imageSlices, [&](const auto& entry) {
         return !p->anim.liveInstances.contains(std::string_view(entry.first));
     });
+    std::erase_if(p->anim.anchoredOffsets, [&](const auto& entry) {
+        return !p->anim.liveInstances.contains(std::string_view(entry.first));
+    });
     previous.clear();
     p->cache.ReleaseRetired();
     p->scroll_ranges.clear();

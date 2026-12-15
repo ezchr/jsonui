@@ -1,0 +1,170 @@
+#include <jsonui/jsonui.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <unordered_set>
+
+using namespace jsonui;
+namespace fs = std::filesystem;
+
+#define CHECK(condition)                                                                                     \
+    do {                                                                                                     \
+        if (!(condition)) {                                                                                  \
+            std::cerr << "line " << __LINE__ << ": " #condition "\n";                                        \
+            return 1;                                                                                        \
+        }                                                                                                    \
+    } while (false)
+
+namespace {
+const control& find(const frame& scene, std::string_view name, int index = -2) {
+    const auto it = std::ranges::find_if(scene.controls, [&](const auto& node) {
+        return node.id == name && (index == -2 || node.index == index);
+    });
+    if (it == scene.controls.end())
+        throw std::runtime_error("missing control: " + std::string(name));
+    return *it;
+}
+
+double number(const control& node, std::string_view key) {
+    const auto* property = node.property_bag.Find(key);
+    return property ? property->NumberOr(-9999) : -9999;
+}
+
+std::vector<std::string> paths(const frame& scene, std::string_view name) {
+    std::vector<std::string> result;
+    for (const auto& node : scene.controls)
+        if (node.id == name)
+            result.push_back(node.path);
+    return result;
+}
+}
+
+int main() {
+    context ctx;
+    const extent view{320, 180};
+    std::string gridError;
+    const auto item = [](std::string id, std::string identity) {
+        factory_item result;
+        result.id = std::move(id);
+        result.identity = std::move(identity);
+        return result;
+    };
+    value bindingScopeDocument;
+    CHECK(value::Parse(R"JSON({
+        "namespace":"dispatch_board",
+        "reader":{"type":"panel","$source|default":"producer","$sibling|default":false,
+            "$ancestor|default":false,"bindings":[
+                {"binding_type":"view","source_control_name":"$source","source_property_name":"#slot",
+                    "target_property_name":"#received","resolve_sibling_scope":"$sibling",
+                    "resolve_ancestor_scope":"$ancestor"}
+            ]},
+        "page":{"type":"screen","property_bag":{"#slot":99},"$hidePrimary|default":false,"controls":[
+            {"panel":{"type":"panel","controls":[
+                {"near":{"type":"panel","controls":[{"producer":{"type":"panel","property_bag":{"#slot":22}}}]}},
+                {"later":{"type":"panel","controls":[{"producer":{"type":"panel","property_bag":{"#slot":33}}}]}},
+                {"default@dispatch_board.reader":{}},
+                {"sibling@dispatch_board.reader":{"$sibling":true}},
+                {"parent@dispatch_board.reader":{"$source":"page","$ancestor":true}},
+                {"contradictory@dispatch_board.reader":{"$source":"page","$ancestor":true,"$sibling":true}},
+                {"computed@dispatch_board.reader":{"$source":"('pro' + 'ducer')","$sibling":"(1 = 0)"}},
+                {"implicit_self":{"type":"panel","property_bag":{"#slot":13},"bindings":[
+                    {"binding_type":"view","source_property_name":"#slot","target_property_name":"#received",
+                        "resolve_sibling_scope":true}
+                ]}},
+                {"deep":{"type":"panel","controls":[{"nest":{"type":"panel","controls":[
+                    {"level":{"type":"panel","property_bag":{"#slot":50}}}
+                ]}}]}},
+                {"shallow":{"type":"panel","controls":[{"level":{"type":"panel","property_bag":{"#slot":60}}}]}},
+                {"depth@dispatch_board.reader":{"$source":"level","$sibling":true}},
+                {"page":{"type":"panel","property_bag":{"#slot":111}}}
+            ]}},
+            {"producer":{"type":"panel","ignored":"$hidePrimary","property_bag":{"#slot":10}}},
+            {"producer":{"type":"panel","property_bag":{"#slot":11}}}
+        ]},
+        "message":{"type":"panel","property_bag":{"#slot":55}},
+        "messages":{"type":"screen","controls":[
+            {"spawn":{"type":"factory","insert_location":"front","control_name":"dispatch_board.message"}},
+            {"receive@dispatch_board.reader":{"$source":"message","$sibling":true}}
+        ]}
+    })JSON",
+                       bindingScopeDocument, gridError));
+    auto dispatchBoard = ctx.create_document(bindingScopeDocument, "dispatch_board.page");
+    const auto& bindingBoard = dispatchBoard.layout(view);
+    CHECK(number(find(bindingBoard, "default"), "#received") == 10);
+    CHECK(number(find(bindingBoard, "sibling"), "#received") == 22);
+    CHECK(number(find(bindingBoard, "parent"), "#received") == 99);
+    CHECK(number(find(bindingBoard, "contradictory"), "#received") == 111);
+    CHECK(number(find(bindingBoard, "computed"), "#received") == 10);
+    CHECK(number(find(bindingBoard, "implicit_self"), "#received") == 13);
+    CHECK(number(find(bindingBoard, "depth"), "#received") == 60);
+    dispatchBoard.set_variable("$hidePrimary", value(true));
+    CHECK(number(find(dispatchBoard.layout(view), "default"), "#received") == 11);
+    auto messages = ctx.create_document(bindingScopeDocument, "dispatch_board.messages");
+    messages.set_factory("spawn", {item("created", "first")});
+    CHECK(number(find(messages.layout(view), "receive"), "#received") == 55);
+
+    value conditionsDocument;
+    CHECK(value::Parse(R"({
+        "namespace":"timetable",
+        "page":{"type":"screen","controls":[
+            {"source":{"type":"panel","bindings":[
+                {"binding_name":"#feed","binding_name_override":"#reading"}
+            ]}},
+            {"reader":{"type":"panel","visible":"#show","property_bag":{"#captured":-1,"#edge":-2},"bindings":[
+                {"binding_type":"view","source_control_name":"source","source_property_name":"#reading",
+                    "target_property_name":"#subscription","binding_condition":"once"},
+                {"binding_name":"#late","binding_name_override":"#captured","binding_condition":"once"},
+                {"binding_name":"#feed","binding_name_override":"#edge","binding_condition":"visibility_changed"}
+            ]}},
+            {"mirror":{"type":"panel","bindings":[
+                {"binding_type":"view","source_control_name":"reader","source_property_name":"#subscription",
+                    "target_property_name":"#reading","binding_condition":"always_when_visible"},
+                {"binding_type":"view","source_control_name":"reader","source_property_name":"#captured",
+                    "target_property_name":"#captured"},
+                {"binding_type":"view","source_control_name":"reader","source_property_name":"#edge",
+                    "target_property_name":"#edge"}
+            ]}},
+            {"row":{"type":"panel","collection_name":"arrivals","property_bag":{"#capture":-3},"bindings":[
+                {"binding_type":"collection","binding_collection_name":"arrivals","binding_name":"#delay",
+                    "binding_name_override":"#capture","binding_condition":"once"}
+            ]}},
+            {"late_caption":{"type":"label","text":"#late","bindings":[
+                {"binding_name":"#late","binding_condition":"once"}
+            ]}}
+        ]}
+    })",
+                       conditionsDocument, gridError));
+    auto timetable = ctx.create_document(conditionsDocument, "timetable.page");
+    const auto mirror = [&](const char* name) {
+        return number(find(timetable.layout(view), "mirror"), name);
+    };
+    timetable.set("#feed", value(10));
+    CHECK(mirror("#reading") == 10 && mirror("#captured") == -1 && mirror("#edge") == -2);
+    CHECK(paths(timetable.layout(view), "reader").empty());
+    timetable.set("#late", value(100));
+    timetable.set("#feed", value(20));
+    timetable.set("#show", value(true));
+    CHECK(mirror("#reading") == 20 && mirror("#captured") == -1 && mirror("#edge") == 20);
+    CHECK(find(timetable.layout(view), "late_caption").text.empty());
+    timetable.set("#feed", value(30));
+    CHECK(mirror("#reading") == 30 && mirror("#edge") == 20);
+    timetable.set("#show", value(false));
+    timetable.set("#feed", value(40));
+    CHECK(mirror("#reading") == 40 && mirror("#edge") == 40);
+    timetable.set("#feed", value(50));
+    CHECK(mirror("#reading") == 50 && mirror("#edge") == 40);
+
+    timetable.set_collection_rows("arrivals", {{"first", {}}});
+    CHECK(number(find(timetable.layout(view), "row"), "#capture") == -3);
+    timetable.set_collection_rows("arrivals", {{"first", {{"#delay", value(7)}}}});
+    CHECK(number(find(timetable.layout(view), "row"), "#capture") == -3);
+    timetable.set_collection_rows("arrivals", {{"second", {{"#delay", value(11)}}}});
+    CHECK(number(find(timetable.layout(view), "row"), "#capture") == 11);
+
+    std::cout << "Binding scope and condition checks passed\n";
+}

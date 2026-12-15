@@ -72,6 +72,8 @@ class Evaluator {
         // Keys view the names stored in the LNodes and Nodes of the tree being built, which outlive
         // every scope, so building the scopes allocates no strings.
         std::unordered_map<std::string_view, const LNode*, detail::fast_string_hash> names{}, direct{};
+        std::vector<const LNode*> pendingChildren;
+        std::size_t childIndex = 0;
     };
 
     struct ScopeGuard {
@@ -149,6 +151,7 @@ class Evaluator {
 
     static std::string ControlName(std::string control);
     const LNode* FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly = false) const;
+    const LNode* FindViewSource(const LNode& node, const json::Value& binding, const Vars* vars) const;
 
     void WrapFinal(LNode& n);
 
@@ -161,6 +164,7 @@ class Evaluator {
 
     void ApplyBindings(LNode& n, const std::vector<Collection>& collections, const Vars* vars,
                        bool parentVisible);
+    void ApplyOffsetBinding(LNode& n, std::string_view target, const Vars* vars) const;
 
     json::Value ResolveValue(const LNode& n, const json::Value& v, const Vars* vars) const;
     static bool Dynamic(const json::Value& v);

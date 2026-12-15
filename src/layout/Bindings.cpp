@@ -30,37 +30,111 @@ std::string Evaluator::ControlName(std::string control) {
 }
 
 const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly) const {
-    if (siblingOnly) {
-        const auto* scope = activeScope ? activeScope->parent : nullptr;
-        if (!scope)
-            return nullptr;
-        if (scope->owner && scope->owner->id == name)
-            return scope->owner;
-        if (const auto it = scope->direct.find(name); it != scope->direct.end())
-            return it->second;
-
-        if (const auto it = scope->names.find(name); it != scope->names.end())
-            return it->second;
-        return scope->owner && scope->owner->src && scope->owner->src->name == name ? scope->owner : nullptr;
-    }
-    if (ancestorOnly) {
+    if (!activeScope || name.empty())
+        return nullptr;
+    if (!siblingOnly && ancestorOnly) {
         for (const NameScope* scope = activeScope; scope; scope = scope->parent)
-            if (scope->owner &&
-                (scope->owner->id == name || (scope->owner->src && scope->owner->src->name == name)))
+            if (scope->owner->id == name)
                 return scope->owner;
         return nullptr;
     }
-    for (const NameScope* scope = activeScope; scope; scope = scope->parent) {
-        if (scope->owner && scope->owner->id == name)
-            return scope->owner;
-        if (const auto it = scope->direct.find(name); it != scope->direct.end())
-            return it->second;
-        if (const auto it = scope->names.find(name); it != scope->names.end())
-            return it->second;
-        if (scope->owner && scope->owner->src && scope->owner->src->name == name)
-            return scope->owner;
+    const auto* root = activeScope;
+    if (siblingOnly) {
+        root = root->parent;
+    } else {
+        while (root->parent)
+            root = root->parent;
+    }
+    if (!root)
+        return nullptr;
+
+    std::unordered_map<const LNode*, const NameScope*> activeChildren;
+    for (auto* scope = activeScope; scope != root; scope = scope->parent)
+        activeChildren.emplace(scope->parent->owner, scope);
+
+    struct Candidate {
+        const LNode* node;
+        const NameScope* scope;
+    };
+
+    std::vector<Candidate> queue{{root->owner, root}};
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        const auto [node, scope] = queue[i];
+        if (node->id == name)
+            return node;
+
+        const auto firstChild = queue.size();
+        const auto active = activeChildren.find(node);
+        const auto* childScope = active == activeChildren.end() ? nullptr : active->second;
+        bool queuedActive = false;
+        const auto append = [&](const LNode* child) {
+            if (!child)
+                return;
+            const bool isActive = childScope && childScope->owner == child;
+            queue.push_back({child, isActive ? childScope : nullptr});
+            queuedActive |= isActive;
+        };
+        if (scope && !scope->pendingChildren.empty()) {
+            // Binding dependencies can build a later sibling first. Lookup still uses document order.
+            for (std::size_t j = 0; j < scope->pendingChildren.size(); ++j) {
+                if (childScope && j == scope->childIndex && !scope->pendingChildren[j] &&
+                    node->src->children[j].get() == childScope->owner->src)
+                    append(childScope->owner);
+                else
+                    append(scope->pendingChildren[j]);
+            }
+        } else {
+            for (const auto& child : node->kids)
+                append(child.get());
+        }
+        if (childScope && !queuedActive)
+            append(childScope->owner);
+        if (!siblingFactoryOutputs.empty()) {
+            std::vector<const SiblingFactoryOutput*> outputs;
+            const auto collectOutput = [&](const LNode* child) {
+                if (const auto found = siblingFactoryOutputs.find(child);
+                    found != siblingFactoryOutputs.end())
+                    outputs.push_back(&found->second);
+            };
+            for (std::size_t child = firstChild; child < queue.size(); ++child)
+                collectOutput(queue[child].node);
+            for (std::size_t outputIndex = 0; outputIndex < outputs.size(); ++outputIndex) {
+                const auto& output = *outputs[outputIndex];
+                const auto before = queue.size();
+                for (const auto& child : output.children) {
+                    if (childScope && childScope->owner == child.get())
+                        continue;
+                    collectOutput(child.get());
+                    append(child.get());
+                }
+                const auto first = queue.begin() + static_cast<std::ptrdiff_t>(firstChild);
+                if (output.front)
+                    std::rotate(first, queue.begin() + static_cast<std::ptrdiff_t>(before), queue.end());
+                if (output.maximum > 0 &&
+                    queue.size() - firstChild > static_cast<std::size_t>(output.maximum)) {
+                    const auto keep = static_cast<std::ptrdiff_t>(output.maximum);
+                    if (output.front)
+                        queue.erase(first + keep, queue.end());
+                    else
+                        queue.erase(first, queue.end() - keep);
+                }
+            }
+        }
     }
     return nullptr;
+}
+
+const LNode* Evaluator::FindViewSource(const LNode& node, const json::Value& binding,
+                                       const Vars* vars) const {
+    const auto* source = binding.Find("source_control_name");
+    const auto name = source ? ControlName(ResolveValue(node, *source, vars).StringOr("")) : std::string{};
+    if (name.empty())
+        return &node;
+    const auto flag = [&](const char* property) {
+        const auto* value = binding.Find(property);
+        return value && ResolveValue(node, *value, vars).BoolOr(false);
+    };
+    return FindControl(name, flag("resolve_sibling_scope"), flag("resolve_ancestor_scope"));
 }
 
 void Evaluator::WrapFinal(LNode& n) {
@@ -119,6 +193,8 @@ bool Evaluator::Lookup(const LNode& n, const std::string& name, const Vars* vars
                 return true;
             }
         }
+        if (std::ranges::find(n.gatedBindingTargets, name) != n.gatedBindingTargets.end())
+            return false;
         if (n.rawChatIndex >= 0 && (name == "#text" || name == "#chat_text") &&
             CollectionValue("chat_text_grid", n.rawChatIndex, "#chat_text", out))
             return true;
@@ -248,12 +324,48 @@ void Evaluator::MaterializeDefaults(LNode& n, const Vars* vars) const {
     }
 }
 
+void Evaluator::ApplyOffsetBinding(LNode& n, std::string_view target, const Vars* vars) const {
+    if (target == "#offset") {
+        if (!n.anchoredOffset)
+            return;
+        n.anchoredOffset->relative = false;
+    } else {
+        const auto* authored = n.src->props.Find("use_anchored_offset");
+        if (!authored)
+            return;
+        const auto flag = ResolveValue(n, *authored, vars);
+        if (!flag.BoolOr(flag.IsInteger() && flag.IntegerOr(1) != 0))
+            return;
+        const auto fraction = [&](const char* name) {
+            json::Value value;
+            const auto* defaults = n.src->props.Find("property_bag");
+            if (n.bag.Find(name) || (defaults && defaults->Find(name)))
+                Lookup(n, name, vars, value);
+            const float scalar = float(value.IsBool() ? value.BoolOr() : value.NumberOr(0));
+            return std::isfinite(scalar) ? scalar : 0.f;
+        };
+        const std::array fractions{fraction("#anchored_offset_value_x"),
+                                   fraction("#anchored_offset_value_y")};
+        if (n.anchoredOffset && n.anchoredOffset->fractions == fractions)
+            return;
+        n.anchoredOffset = AnimHost::AnchoredOffset{fractions};
+    }
+    if (services.anim)
+        services.anim->anchoredOffsets.insert_or_assign(n.instanceKey, *n.anchoredOffset);
+}
+
 void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collections, const Vars* vars,
                               bool parentVisible) {
 
     for (const auto& key : n.defaultKeys)
         n.bag.Erase(key);
     n.defaultKeys.clear();
+    n.gatedBindingTargets.clear();
+    if (services.anim) {
+        const auto& offsets = services.anim->anchoredOffsets;
+        if (const auto it = offsets.find(n.instanceKey); it != offsets.end())
+            n.anchoredOffset = it->second;
+    }
 
     const auto& order = [&]() -> const std::vector<std::size_t>& {
         if (n.src->hasBindingPlan || n.src->bindings.size() < 2)
@@ -276,25 +388,32 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 if ((flag.IsBool() || flag.IsNumber()) && Truthy(flag))
                     continue;
             }
-            const auto* conditionValue = b.Find("binding_condition");
-            const std::string_view condition = conditionValue && conditionValue->IsString()
-                                                   ? std::string_view(conditionValue->StringOrEmpty())
-                                                   : "always";
-            const auto* typeValue = b.Find("binding_type");
-            const std::string_view type =
-                typeValue && typeValue->IsString() ? std::string_view(typeValue->StringOrEmpty()) : "global";
+            const auto* bindingType = b.Find("binding_type");
+            const auto type = bindingType ? bindingType->StringOr("global") : "global";
             if (type == "none")
                 continue;
+            const auto* gate = b.Find("binding_condition");
+            // View subscriptions and collection membership are maintained independently of controller reads.
+            const auto condition = gate && type != "view" && type != "collection_details"
+                                       ? ResolveValue(n, *gate, vars).StringOr("none")
+                                       : "none";
             const bool gated = condition == "visible" || condition == "always_when_visible" ||
                                condition == "visibility_changed";
+            if (pass == 0 && (gated || condition == "once")) {
+                const auto* target = b.Find("binding_name_override");
+                if (!target || !target->IsString())
+                    target = b.Find("binding_name");
+                if (target && target->IsString() && target->StringOrEmpty().starts_with('#'))
+                    n.gatedBindingTargets.push_back(target->StringOrEmpty());
+            }
             if (condition == "visibility_changed")
-                Volatile(); // depends on the previous evaluation, not only on inputs
+                Volatile();
             if (gated)
                 hasGated = true;
             if (gated != (pass == 1))
                 continue;
             bool visible = parentVisible;
-            if (gated || condition == "once") {
+            if (gated) {
                 const auto* defaults = n.src->props.Find("property_bag");
                 if (n.bag.Find("#visible") || (defaults && defaults->Find("#visible"))) {
                     json::Value value;
@@ -302,12 +421,11 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                         visible = visible && Truthy(value);
                 } else if (const auto* v = n.src->props.Find("visible")) {
                     const auto resolved = Resolve(n, *v, vars);
-                    visible = visible && (resolved.IsNull() || Truthy(resolved) ||
-                                          (resolved.IsString() && resolved.StringOrEmpty().empty()));
+                    visible =
+                        visible && (Truthy(resolved) || (resolved.IsString() && resolved.StringOrEmpty().empty()));
                 }
             }
             AnimHost::BindingRec* rec = nullptr;
-            // collection_details writes fresh membership properties and never consumes a binding record.
             if (services.anim && type != "collection_details") {
                 auto& state = services.anim->bindingRecs;
                 std::string key;
@@ -335,33 +453,27 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 }
             }
             const auto apply = [&](const std::string& target, json::Value value) {
+                const bool offset = target == "#offset" || target == "#anchored_offset_value_x" ||
+                                    target == "#anchored_offset_value_y";
+                const bool deliverOffset =
+                    offset && (!rec || !rec->delivered || rec->value.Dump() != value.Dump());
                 if (rec) {
                     rec->value = value;
                     rec->hasValue = true;
-                    rec->updated = services.anim->epoch;
+                    rec->delivered = true;
                 }
                 n.bag.Set(target, std::move(value));
+                if (deliverOffset)
+                    ApplyOffsetBinding(n, target, vars);
             };
             const auto missing = [&](const std::string& target) {
-                if (rec && rec->hasValue)
-                    n.bag.Set(target, rec->value);
-                else if (target == "#visible" && !n.bag.Find(target))
-                    n.bag.Set(target, json::Value(false));
-            };
-            const auto skip = [&](const std::string& target) {
-                bool blocked = condition == "always_when_visible" && !visible;
                 if (rec) {
-                    if (condition == "once")
-                        blocked = rec->hasValue;
-                    else if (condition == "visible")
-                        blocked = !visible;
-                    else if (condition == "visibility_changed")
-                        blocked = visible == rec->previousVisible;
-                    if (blocked && rec->hasValue)
+                    rec->delivered = false;
+                    if (rec->hasValue)
                         n.bag.Set(target, rec->value);
-                } else if (condition == "visible" || condition == "visibility_changed")
-                    blocked = !visible;
-                return blocked;
+                }
+                if ((!rec || !rec->hasValue) && target == "#visible" && !n.bag.Find(target))
+                    n.bag.Set(target, json::Value(false));
             };
             if (type == "collection_details") {
                 const auto* name = b.Find("binding_collection_name");
@@ -400,42 +512,26 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 continue;
             }
             if (type == "view") {
-                Volatile(); // the value comes from another control
                 const json::Value* expr = b.Find("source_property_name");
                 const json::Value* target = b.Find("target_property_name");
                 if (!expr || !expr->IsString() || !target || !target->IsString())
                     continue;
-                if (skip(target->StringOrEmpty()))
+                const auto* source = FindViewSource(n, b, vars);
+                if (!source) {
+                    missing(target->StringOrEmpty());
                     continue;
-                const LNode* source = &n;
-                if (const json::Value* sc = b.Find("source_control_name");
-                    sc && sc->IsString() && !sc->StringOrEmpty().empty()) {
-
-                    const std::string control = ControlName(sc->StringOrEmpty());
-                    if (control != n.id) {
-                        source = FindControl(
-                            control,
-                            b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope")),
-                            b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope")));
-                        if (!source) {
-
-                            missing(target->StringOrEmpty());
-                            continue;
-                        }
-                    }
                 }
                 json::Value result;
                 std::string text = expr->StringOrEmpty();
-                if (!IsExpression(text) && !text.empty() && text[0] == '#') {
+                if (!IsExpression(text) && !text.empty() && (text[0] == '#' || text[0] == '$')) {
                     if (!Lookup(*source, text, vars, result)) {
                         missing(target->StringOrEmpty());
                         continue;
                     }
-                } else if (!IsExpression(text) && !text.empty() && text[0] == '$') {
-                    if (!Lookup(*source, text, vars, result)) {
-                        missing(target->StringOrEmpty());
-                        continue;
-                    }
+                    if (result.IsString() && !result.IsLiteralString() && result.StringOrEmpty().size() > 1 &&
+                        result.StringOrEmpty()[0] == '#' && result.StringOrEmpty() != target->StringOrEmpty())
+                        if (const json::Value* named = n.bag.Find(result.StringOrEmpty()))
+                            result = *named;
                 } else {
                     ExprEnv env;
                     env.binding = [&](const std::string& name, json::Value& out) {
@@ -450,22 +546,16 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     }
                 }
 
-                if (result.IsString() && result.StringOrEmpty().size() > 1 &&
-                    result.StringOrEmpty()[0] == '#' && result.StringOrEmpty() != target->StringOrEmpty())
-                    if (const json::Value* named = n.bag.Find(result.StringOrEmpty()))
-                        result = *named;
                 apply(target->StringOrEmpty(), std::move(result));
                 continue;
             }
             const json::Value* nameJson = b.Find("binding_name");
-            if (!nameJson || !nameJson->IsString())
+            if (!nameJson || !nameJson->IsString() || nameJson->StringOrEmpty().empty())
                 continue;
             const std::string name = nameJson->StringOrEmpty();
             std::string target = name;
             if (const json::Value* o = b.Find("binding_name_override"); o && o->IsString())
                 target = o->StringOrEmpty();
-            if (skip(target))
-                continue;
             json::Value value;
             bool have = false;
 
@@ -480,6 +570,22 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                         break;
                     }
             }
+            bool blocked = (condition == "visible" || condition == "always_when_visible") && !visible;
+            if (condition == "once") {
+                blocked = (type == "collection" && row < 0) || (rec && rec->readOnce);
+                if (rec && !blocked)
+                    rec->readOnce = true;
+            } else if (condition == "visibility_changed" && rec) {
+                blocked = visible == rec->previousVisible;
+            }
+            if (blocked) {
+                if (rec) {
+                    rec->delivered = false;
+                    if (rec->hasValue)
+                        n.bag.Set(target, rec->value);
+                }
+                continue;
+            }
             if (IsExpression(name)) {
 
                 ExprEnv env;
@@ -492,21 +598,9 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     return Lookup(n, nm, vars, out);
                 };
                 have = EvalExpression(name, env, value);
-
-                if (have && value.IsString() && value.StringOrEmpty().size() > 1 &&
-                    value.StringOrEmpty()[0] == '#') {
-                    const std::string named = value.StringOrEmpty();
-                    have =
-                        row >= 0 ? CollectionValue(rowCollection, row, named, value) : Global(named, value);
-                }
             } else if (type == "collection") {
-                const json::Value* c = b.Find("binding_collection_name");
-                const std::string collection = c && c->IsString() ? c->StringOrEmpty() : std::string();
-                for (size_t i = collections.size(); i-- > 0;)
-                    if (collections[i].name == collection) {
-                        have = CollectionValue(collection, collections[i].index, name, value);
-                        break;
-                    }
+                if (row >= 0)
+                    have = CollectionValue(rowCollection, row, name, value);
             } else {
                 have = Global(name, value);
             }
@@ -656,6 +750,19 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
     }
 
     for (const auto& [key, value] : n.bag.ObjectOrEmpty()) {
+        if (key == "#offset") {
+            auto offset = json::Value::MakeArray();
+            for (std::size_t axis = 0; axis < 2; ++axis) {
+                float component = 0;
+                if (axis < value.ArrayOrEmpty().size()) {
+                    const auto& item = value.ArrayOrEmpty()[axis];
+                    component = float(item.IsBool() ? item.BoolOr() : item.NumberOr());
+                }
+                offset.Push(json::Value(std::isfinite(component) ? double(component) : 0.));
+            }
+            n.p.Set("offset", std::move(offset));
+            continue;
+        }
         if (key == "#texture_file_system" && (n.type == "image")) {
             n.p.Set("texture_file_system", json::Value(value.StringOr("")));
             continue;
