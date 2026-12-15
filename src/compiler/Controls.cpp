@@ -1,3 +1,4 @@
+#include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/JsonUi.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiReference.hpp"
@@ -7,7 +8,6 @@
 #include <charconv>
 #include <cmath>
 #include <deque>
-#include <jsonui/detail/FastHash.hpp>
 #include <optional>
 #include <utility>
 
@@ -75,10 +75,8 @@ class Scope {
   public:
     explicit Scope(const Vars& base) : base_(&base) {
     }
-
     explicit Scope(const Scope* parent) : parent_(parent) {
     }
-
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
@@ -93,38 +91,23 @@ class Scope {
         }
         return nullptr;
     }
-
     bool Contains(std::string_view name) const {
         return Find(name) != nullptr;
     }
-
     void Set(const std::string& name, json::Value value) {
         own_.insert_or_assign(name, std::move(value));
-    }
-
-    Vars Flatten() const {
-        Vars out = parent_ ? parent_->Flatten() : Vars{};
-        if (base_)
-            for (const auto& [k, v] : *base_)
-                out.insert_or_assign(k, v);
-        for (const auto& [k, v] : own_)
-            out.insert_or_assign(k, v);
-        return out;
     }
 
   private:
     struct Hash {
         using is_transparent = void;
-
         std::size_t operator()(std::string_view v) const noexcept {
             return detail::fast_string_hash{}(v);
         }
-
         std::size_t operator()(const detail::hashed_view& v) const noexcept {
             return v.hash;
         }
     };
-
     std::unordered_map<std::string, json::Value, Hash, detail::hashed_view_equal> own_;
     const Vars* base_ = nullptr;
     const Scope* parent_ = nullptr;
@@ -288,20 +271,15 @@ class Builder {
     std::unique_ptr<Node> BuildDefinition(const std::string& key, const std::string& ns, const Vars& vars,
                                           const std::string& parentPath, int depth) {
         templateNamespace = ns;
-        return BuildTemplate(key, vars, parentPath, depth);
+        const Scope scope(vars);
+        return BuildTemplate(key, scope, parentPath, depth);
     }
 
     std::unique_ptr<Node>
-<<<<<<< HEAD
-    Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Vars& parentVars,
+    Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Scope& parentVars,
           const std::string& parentPath, int depth,
           const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr,
           bool updateTemplateNamespace = false) {
-=======
-    Build(const std::string& key, const json::Value& overrides, const std::string& ns,
-          const Scope& parentVars, const std::string& parentPath, int depth,
-          const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr) {
->>>>>>> origin/main
         if (depth > 64 || report.nodes >= 100000) {
             report.missingControls.insert("template expansion limit: " + key);
             return nullptr;
@@ -606,13 +584,7 @@ class Builder {
                     descriptor->key = key;
                     descriptor->ns = ns;
                     descriptor->parentPath = node->path;
-<<<<<<< HEAD
                     descriptor->vars = node->factoryVariables;
-=======
-                    if (!deferredScope)
-                        deferredScope = std::make_shared<const Vars>(vars.Flatten());
-                    descriptor->vars = deferredScope;
->>>>>>> origin/main
                     descriptor->depth = depth + 1;
                 }
                 node->factoryControls.push_back({id, {}, descriptor});
@@ -620,7 +592,7 @@ class Builder {
             }
             auto [entry, added] = templates.try_emplace(key);
             if (added)
-                entry->second = BuildTemplate(key, *node->factoryVariables, node->path, depth + 1);
+                entry->second = BuildTemplate(key, Scope(*node->factoryVariables), node->path, depth + 1);
             if (entry->second)
                 node->factoryControls.emplace_back(id, entry->second);
         };
@@ -748,7 +720,7 @@ class Builder {
         }
     }
 
-    json::Value WheelStates(const json::Value& authored, const Vars& vars) {
+    json::Value WheelStates(const json::Value& authored, const Scope& vars) {
         const VarScope outer{vars, &globals};
         const auto* list = &authored;
         for (int level = 0; level < 16 && list && list->IsString() && list->StringOrEmpty().starts_with('$'); ++level)
@@ -764,7 +736,7 @@ class Builder {
                 if (Truthy(flag))
                     continue;
             }
-            Vars local = vars;
+            Scope local(&vars);
             for (const auto& [key, declared] : state.ObjectOrEmpty())
                 if (key.starts_with('$') && !declared.IsNull())
                     AssignVariable(local, key, declared);
@@ -796,19 +768,14 @@ class Builder {
         return states;
     }
 
-    std::unique_ptr<Node> BuildTemplate(const std::string& key, const Vars& vars,
+    std::unique_ptr<Node> BuildTemplate(const std::string& key, const Scope& vars,
                                         const std::string& parentPath, int depth) {
         const auto ns = templateNamespace;
         return Build(key, json::Value::MakeObject(), ns, vars, parentPath, depth, nullptr, true);
     }
 
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-<<<<<<< HEAD
-                      int depth, const Vars& vars, std::unordered_set<std::string>& visited) {
-=======
-                      int depth, const Scope& vars, std::unordered_set<std::string>& visited,
-                      const std::string& alternateNs = {}, std::string* resolvedNs = nullptr) {
->>>>>>> origin/main
+                      int depth, const Scope& vars, std::unordered_set<std::string>& visited) {
         if (depth > 64) {
             report.missingControls.insert("inheritance depth limit: " + ref);
             return;
@@ -862,13 +829,8 @@ std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference
     const size_t dot = reference.find('.');
     const std::string ns = dot == std::string::npos ? "" : reference.substr(0, dot);
     const std::string name = dot == std::string::npos ? reference : reference.substr(dot + 1);
-<<<<<<< HEAD
     Vars vars = rootVars;
     return builder.BuildDefinition(name + "@" + reference, ns, vars, {}, 0);
-=======
-    const Scope vars(rootVars);
-    return builder.Build(name + "@" + reference, json::Value::MakeObject(), ns, vars, {}, 0);
->>>>>>> origin/main
 }
 
 std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
@@ -881,16 +843,8 @@ std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factor
                                      const Vars* environment) {
     if (!factory.attempted) {
         factory.attempted = true;
-<<<<<<< HEAD
         factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : Vars{}, report,
                                                environment);
-=======
-        Builder builder(library, report, library.GlobalVariables(), true);
-        static const Vars none;
-        const Scope scope(factory.vars ? *factory.vars : none);
-        factory.compiled = builder.Build(factory.key, json::Value::MakeObject(), factory.ns, scope,
-                                         factory.parentPath, factory.depth);
->>>>>>> origin/main
         factory.vars.reset();
     }
     return factory.compiled;

@@ -134,7 +134,17 @@ const LNode* Evaluator::FindViewSource(const LNode& node, const json::Value& bin
         const auto* value = binding.Find(property);
         return value && ResolveValue(node, *value, vars).BoolOr(false);
     };
-    return FindControl(name, flag("resolve_sibling_scope"), flag("resolve_ancestor_scope"));
+    const bool sibling = flag("resolve_sibling_scope");
+    const auto* found = FindControl(name, sibling, flag("resolve_ancestor_scope"));
+    // Reading another control (or failing to find one) depends on the tree around this control.
+    // A sibling-scope source lies within the parent's subtree; anything else is not reusable.
+    if (found != &node) {
+        if (sibling)
+            SiblingView();
+        else
+            Volatile();
+    }
+    return found;
 }
 
 void Evaluator::WrapFinal(LNode& n) {
@@ -154,10 +164,7 @@ void Evaluator::WrapFinal(LNode& n) {
         n.lines = services.fonts->layout_metrics(n.text, style).lines;
         return;
     }
-<<<<<<< HEAD
     WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines, n.bag.Find("#edit_wrap_long_words"));
-=======
-    WrapLines(n.text, scale, font, n.w > 0 ? n.w : 0.f, n.lines);
     if (n.bag.Find("#edit_display_text") || n.h <= 0 || n.lines.size() < 2)
         return;
     // Like the game, keep only the lines whose step fits the label's height and end the last kept
@@ -187,7 +194,6 @@ void Evaluator::WrapFinal(LNode& n) {
         popLetter();
     if (dots <= limit)
         last += "...";
->>>>>>> origin/main
 }
 
 void Evaluator::WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
@@ -553,30 +559,6 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 if (!source) {
                     missing(target->StringOrEmpty());
                     continue;
-<<<<<<< HEAD
-=======
-                const LNode* source = &n;
-                if (const json::Value* sc = b.Find("source_control_name");
-                    sc && sc->IsString() && !sc->StringOrEmpty().empty()) {
-
-                    const std::string control = ControlName(sc->StringOrEmpty());
-                    if (control != n.id) {
-                        const bool sibling =
-                            b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope"));
-                        if (sibling)
-                            SiblingView(); // resolved within the parent's subtree
-                        else
-                            Volatile(); // the value comes from another control
-                        source = FindControl(control, sibling,
-                                             b.Find("resolve_ancestor_scope") &&
-                                                 Truthy(*b.Find("resolve_ancestor_scope")));
-                        if (!source) {
-
-                            missing(target->StringOrEmpty());
-                            continue;
-                        }
-                    }
->>>>>>> origin/main
                 }
                 json::Value result;
                 std::string text = expr->StringOrEmpty();

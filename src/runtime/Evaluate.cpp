@@ -618,22 +618,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     for (const json::Value& b : node.bindings) {
         if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
             continue;
-<<<<<<< HEAD
-        Volatile(); // view subscriptions depend on the constructed tree
         if (!FindViewSource(*n, b, vars))
-=======
-        const json::Value* sc = b.Find("source_control_name");
-        if (!sc || !sc->IsString() || sc->StringOrEmpty().empty() ||
-            ControlName(sc->StringOrEmpty()) == n->id)
-            continue; // reads only this control's own (recorded) inputs
-        const bool sibling = b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope"));
-        if (sibling)
-            SiblingView(); // resolved within the parent's subtree
-        else
-            Volatile(); // the value comes from another control
-        if (!FindControl(ControlName(sc->StringOrEmpty()), sibling,
-                         b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope"))))
->>>>>>> origin/main
             deferredView = true;
     }
     const auto applyOverrides = [&] {
