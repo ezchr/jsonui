@@ -65,12 +65,7 @@ void Value::Push(Value value) {
 }
 
 bool Value::operator==(const Value& other) const {
-    if (IsNumber() && other.IsNumber()) {
-        if (IsInteger() && other.IsInteger())
-            return IntegerOr() == other.IntegerOr();
-        return IsInteger() == other.IsInteger() && NumberOr() == other.NumberOr();
-    }
-    return storage_ == other.storage_;
+    return storage_ == other.storage_ && IsLiteralString() == other.IsLiteralString();
 }
 
 bool Value::Equivalent(const Value& other) const {
@@ -333,6 +328,14 @@ struct Parser {
                 out = Value::Integer(integer);
                 return true;
             }
+            if (*first != '-') {
+                std::uint64_t large = 0;
+                const auto unsignedResult = std::from_chars(first, number.c_str() + number.size(), large);
+                if (unsignedResult.ec == std::errc{} && unsignedResult.ptr == number.c_str() + number.size()) {
+                    out = Value::Unsigned(large);
+                    return true;
+                }
+            }
         }
         char* end = nullptr;
         const double v = std::strtod(number.c_str(), &end);
@@ -365,6 +368,10 @@ void DumpValue(std::string& out, const Value& j, int indent, int level) {
         break;
     case Value::Type::Number: {
         char buffer[64];
+        if (const auto* integer = j.GetIf<std::uint64_t>()) {
+            out += std::to_string(*integer);
+            break;
+        }
         if (j.IsInteger()) {
             std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(j.IntegerOr()));
             out += buffer;
@@ -444,6 +451,8 @@ std::string Value::Text() const {
         return StringOrEmpty();
     case Type::Number: {
         char buffer[64];
+        if (const auto* integer = GetIf<std::uint64_t>())
+            return std::to_string(*integer);
         if (IsInteger())
             std::snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(IntegerOr()));
         else if (!std::isfinite(NumberOr()))

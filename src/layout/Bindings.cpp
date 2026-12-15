@@ -203,7 +203,7 @@ Vars Evaluator::FlattenVars(const Vars* vars) const {
 }
 
 json::Value Evaluator::Resolve(const LNode& n, const json::Value& v, const Vars* vars) const {
-    if (!v.IsString())
+    if (!v.IsString() || v.IsLiteralString())
         return v;
     const std::string& s = v.StringOrEmpty();
     if (s.empty())
@@ -530,6 +530,8 @@ json::Value Evaluator::ResolveValue(const LNode& n, const json::Value& v, const 
 }
 
 bool Evaluator::Dynamic(const json::Value& v) {
+    if (v.IsLiteralString())
+        return false;
     if (v.IsString())
         return !v.StringOrEmpty().empty() && (v.StringOrEmpty()[0] == '#' || v.StringOrEmpty()[0] == '$' ||
                                               IsExpression(v.StringOrEmpty()));

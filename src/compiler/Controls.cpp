@@ -19,33 +19,10 @@ bool IsNameChar(char c) {
 
 // Expression strings have no escape sequences, so a value is quoted with whichever quote it does not
 // contain; text containing both kinds becomes a parenthesized concatenation of safe pieces.
-std::string QuoteLiteral(const std::string& text) {
-    if (!text.contains('\''))
-        return "'" + text + "'";
-    if (!text.contains('"'))
-        return "\"" + text + "\"";
-    std::string out = "(";
-    std::string piece;
-    char quote = 0;
-    const auto flush = [&] {
-        if (!quote)
-            return;
-        if (out.size() > 1)
-            out += " + ";
-        out += quote + piece + quote;
-        piece.clear();
-        quote = 0;
-    };
-    for (char c : text) {
-        const char needed = c == '\'' ? '"' : c == '"' ? '\'' : 0;
-        if (needed && quote && quote != needed)
-            flush();
-        if (!quote)
-            quote = needed ? needed : '\'';
-        piece += c;
-    }
-    flush();
-    return out + ")";
+bool IsVariableName(std::string_view text) {
+    return text.size() > 1 && text.front() == '$' && std::all_of(text.begin() + 1, text.end(), [](char c) {
+               return IsNameChar(c) || c == '-';
+           });
 }
 
 std::string Literal(const json::Value& v, bool expression) {
@@ -53,12 +30,20 @@ std::string Literal(const json::Value& v, bool expression) {
     case json::Value::Type::Bool:
         return v.BoolOr() ? "true" : "false";
     case json::Value::Type::Number:
-        return v.Dump();
+        return expression ? ExpressionNumberLiteral(v) : v.Dump();
 
-    case json::Value::Type::String:
-        return expression && !(v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#')
-                   ? QuoteLiteral(v.StringOrEmpty())
-                   : v.StringOrEmpty();
+    case json::Value::Type::String: {
+        if (!expression || (!v.IsLiteralString() && v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#'))
+            return v.StringOrEmpty();
+        std::string quoted = "'";
+        for (const char c : v.StringOrEmpty()) {
+            if (c == '\\' || c == '\'')
+                quoted += '\\';
+            quoted += c;
+        }
+        quoted += '\'';
+        return quoted;
+    }
     case json::Value::Type::Null:
         return expression ? "null" : "";
     default:
@@ -82,27 +67,56 @@ struct VarScope {
 
 json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
                            std::unordered_set<std::string>* unresolved, int depth) {
-    if (depth > 16)
+    if (depth > 16 || value.IsLiteralString())
         return value;
     switch (value.GetType()) {
     case json::Value::Type::String: {
         const std::string& s = value.StringOrEmpty();
         if (!s.contains('$'))
             return value;
-        if (s.size() > 1 && s[0] == '$' && std::all_of(s.begin() + 1, s.end(), [](char c) {
-                return IsNameChar(c);
-            })) {
-            const json::Value* found = vars.Find(s);
-            if (!found) {
+        if (IsVariableName(s)) {
+            if (const auto* found = vars.Find(s)) {
+                if (const auto* marker = found->Find("__string"); marker && marker->BoolOr(false)) {
+                    const auto* payload = found->Find("value");
+                    if (!payload || payload->IsNull())
+                        return value;
+                    const auto* raw = found->Find("__rawtext");
+                    auto result = *payload;
+                    if (!raw || !raw->BoolOr(false)) {
+                        for (int i = depth; i < 16 && result.IsString() && IsExpression(result.StringOrEmpty()); ++i) {
+                            const auto expression = SubstituteImpl(result, vars, unresolved, i + 1);
+                            if (!EvalExpression(expression.StringOrEmpty(), {}, result) || result.IsNull())
+                                return value;
+                        }
+                    }
+                    if (result.IsString())
+                        return json::Value::MakeLiteralString(std::move(result.As<std::string>()));
+                    return result;
+                }
+                return SubstituteImpl(*found, vars, unresolved, depth + 1);
+            }
+            if (!s.contains('-')) {
                 if (unresolved)
                     unresolved->insert(s);
                 return value;
             }
-            return SubstituteImpl(*found, vars, unresolved, depth + 1);
         }
         const bool expression = IsExpression(s);
         std::string out;
         for (size_t i = 0; i < s.size();) {
+            if (expression && (s[i] == '\'' || s[i] == '"')) {
+                const char quote = s[i];
+                const auto start = i++;
+                while (i < s.size()) {
+                    const char c = s[i++];
+                    if (c == quote)
+                        break;
+                    if (c == '\\' && i < s.size() && (s[i] == quote || s[i] == '\\'))
+                        ++i;
+                }
+                out.append(s, start, i - start);
+                continue;
+            }
             if (s[i] != '$') {
                 out += s[i++];
                 continue;
@@ -110,8 +124,18 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
             size_t j = i + 1;
             while (j < s.size() && IsNameChar(s[j]))
                 j++;
+            const json::Value* found = nullptr;
+            if (j < s.size() && s[j] == '-') {
+                size_t end = j + 1;
+                while (end < s.size() && (IsNameChar(s[end]) || s[end] == '-'))
+                    ++end;
+                found = vars.Find(s.substr(i, end - i));
+                if (found)
+                    j = end;
+            }
             const std::string name = s.substr(i, j - i);
-            const json::Value* found = name.size() > 1 ? vars.Find(name) : nullptr;
+            if (!found && name.size() > 1)
+                found = vars.Find(name);
             if (found) {
                 out += Literal(SubstituteImpl(*found, vars, unresolved, depth + 1), expression);
             } else {
