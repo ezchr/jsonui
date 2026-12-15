@@ -42,6 +42,14 @@ std::string TemplateKey(std::string_view reference) {
     return std::string(name) + "@" + std::string(reference);
 }
 
+std::string QualifiedTemplateKey(std::string_view reference, const std::string& currentNamespace) {
+    auto key = TemplateKey(reference);
+    const auto at = key.find('@');
+    if (at != key.npos && !std::string_view(key).substr(at + 1).contains('.') && !currentNamespace.empty())
+        key.insert(at + 1, currentNamespace + ".");
+    return key;
+}
+
 std::string Literal(const json::Value& v, bool expression) {
     switch (v.GetType()) {
     case json::Value::Type::Bool:
@@ -544,7 +552,7 @@ class Builder {
         if (node->type == "grid" || node->type == "grid_page_indicator") {
             if (const json::Value* tmpl = node->props.Find("grid_item_template");
                 tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
-                gridTemplateKey = TemplateKey(tmpl->StringOrEmpty());
+                gridTemplateKey = QualifiedTemplateKey(tmpl->StringOrEmpty(), templateNamespace);
                 node->gridTemplate = BuildTemplate(gridTemplateKey, vars, node->path, depth + 1);
             }
         }
@@ -602,7 +610,7 @@ class Builder {
             const auto* ids = factory->Find("control_ids");
             if (name && name->IsString() && !name->StringOrEmpty().empty() &&
                 !name->StringOrEmpty().ends_with('@')) {
-                const auto key = TemplateKey(name->StringOrEmpty());
+                const auto key = QualifiedTemplateKey(name->StringOrEmpty(), templateNamespace);
                 const auto* collection = node->props.Find("collection_name");
                 // A collection grid already instantiates each row from its template.
                 const bool repeatsGridTemplate = node->type == "grid" && node->gridTemplate &&
