@@ -241,24 +241,24 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
     n.ay = ay;
     if (n.type == "label")
         WrapFinal(n);
-    std::vector<LNode*> live;
-    for (auto& k : n.kids)
-        if (k->visible)
-            live.push_back(k.get());
     if (n.type == "stack_panel") {
         const bool vertical = StackVertical(n);
         if (n.Bool("use_priority", false)) {
             const float available = vertical ? n.h : n.w;
             float required = 0;
-            for (const LNode* k : live)
-                if (k->Str("priority_rule") != "show_when_controls_are_hidden")
+            for (const auto& k : n.kids)
+                if (k->visible && k->Str("priority_rule") != "show_when_controls_are_hidden")
                     required += vertical ? k->h : k->w;
             if (required <= available) {
-                for (LNode* k : live)
-                    if (k->Str("priority_rule") == "show_when_controls_are_hidden")
+                for (auto& k : n.kids)
+                    if (k->visible && k->Str("priority_rule") == "show_when_controls_are_hidden")
                         k->visible = false;
             } else if (available > 0) {
-                auto ordered = live;
+                std::vector<LNode*> ordered;
+                ordered.reserve(n.kids.size());
+                for (auto& k : n.kids)
+                    if (k->visible)
+                        ordered.push_back(k.get());
                 std::stable_sort(ordered.begin(), ordered.end(), [](const LNode* a, const LNode* b) {
                     return a->Num("priority", 0) < b->Num("priority", 0);
                 });
@@ -271,13 +271,12 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
                         k->visible = false;
                 }
             }
-            std::erase_if(live, [](const LNode* k) {
-                return !k->visible;
-            });
         }
         const bool childAnchors = n.Bool("use_child_anchors", false);
         float cursor = 0;
-        for (LNode* k : live) {
+        for (auto& k : n.kids) {
+            if (!k->visible)
+                continue;
             float ox = 0, oy = 0;
             Offset(*k, n.w, n.h, ox, oy);
             if (vertical) {
@@ -298,9 +297,16 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
             Place(*k, ax + k->x, ay + k->y);
         }
     } else if (n.type == "grid") {
+        std::vector<LNode*> live;
+        live.reserve(n.kids.size());
+        for (auto& k : n.kids)
+            if (k->visible)
+                live.push_back(k.get());
         PlaceGrid(n, live, ax, ay);
     } else {
-        for (LNode* k : live) {
+        for (auto& k : n.kids) {
+            if (!k->visible)
+                continue;
             float ox = 0, oy = 0;
             Offset(*k, n.w, n.h, ox, oy);
             float cx = 0, cy = 0;
