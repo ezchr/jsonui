@@ -171,6 +171,7 @@ class Evaluator {
                       const json::Value* inlineHead = nullptr);
 
     void ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars);
+    void ResolveCycler(LNode& n);
 
     const std::string& AnimKey(const LNode& n) const;
 

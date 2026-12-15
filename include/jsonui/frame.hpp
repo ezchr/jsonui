@@ -45,6 +45,7 @@ struct control {
     rect scroll_track;
     float scroll_max = 0;
     std::vector<value> binding_specs;
+    std::size_t cycle_page = 0, cycle_pages = 0;
     std::optional<float> slider_progress_ratio;
     std::optional<std::array<float, 4>> nine_slice_override;
 };
@@ -56,10 +57,18 @@ struct draw_command {
     std::size_t control_index;
 };
 
+enum class presented_texture { ready, missing_placeholder };
+
+struct presented_sprite {
+    std::size_t control_index;
+    presented_texture texture = presented_texture::ready;
+};
+
 struct frame {
     extent viewport;
     std::vector<control> controls;
     std::vector<draw_command> draws;
+    std::size_t revision = 0;
     const control* hit_test(float x, float y) const noexcept;
 };
 }

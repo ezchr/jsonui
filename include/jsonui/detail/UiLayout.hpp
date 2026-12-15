@@ -58,22 +58,55 @@ class UiData {
 
 struct AnimHost {
     struct Rec {
+        struct SheetState {
+            struct TextureExtent {
+                std::string texture;
+                std::string provider;
+                std::array<int, 2> physical{};
+                std::array<float, 2> authored{};
+                bool operator==(const TextureExtent&) const = default;
+            };
+
+            std::optional<double> resetAt;
+            std::optional<double> lastUpdate;
+            std::optional<TextureExtent> extent;
+            std::optional<double> extentPresentedAt;
+            float elapsed = 0;
+            int frame = 0;
+            bool descending = false;
+        };
+
         double start = 0;
         uint64_t seen = 0;
         bool finished = false;
         std::string destroyName, transitionEvent;
-        double lastTick = 0, stepElapsed = 0, activation = 0, transitionUntil = 0;
+        double lastTick = 0, activation = 0, transitionUntil = 0;
         double stepStart = 0, stepDuration = 0;
         std::string ownerKey;
         size_t step = 0;
+        std::vector<SheetState> sheets;
         bool started = false;
+        bool needsPresentation = false;
+        std::optional<double> presentedAt;
         uint64_t playSerial = 0, resetSerial = 0, headPlaySerial = 0;
         std::string definitionSignature;
         std::unordered_map<std::string, json::Value> written;
         json::Value stepFrom, stepTo;
+
+        bool WaitingForSheetExtent() const {
+            return step < sheets.size() && sheets[step].extent && !sheets[step].extentPresentedAt;
+        }
     };
 
     double now = 0;
+
+    struct UpdateInterval {
+        double begin;
+        double end;
+    };
+
+    std::vector<UpdateInterval> pendingUpdates;
+    bool explicitUpdates = false;
     uint64_t epoch = 0;
     bool animating = false;
     std::unordered_map<std::string, Rec> recs;
@@ -184,6 +217,7 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
     std::function<std::optional<texture_asset>(std::string_view, std::string_view)> textureAsset;
+    const std::unordered_map<std::string, std::size_t>* cyclerPages = nullptr;
     std::function<std::string(const std::string& key)> localize;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
@@ -252,6 +286,9 @@ struct LNode {
     const Node* src = nullptr;
     std::unique_ptr<NodeMemo> memo;
     std::string type;
+    std::size_t cyclePage = 0, cyclePages = 0;
+    bool IsImage() const { return type == "image" || type == "image_cycler"; }
+    bool IsLabel() const { return type == "label" || type == "label_cycler"; }
     std::string id;
     bool visible = true, enabled = true;
     bool paint = true;

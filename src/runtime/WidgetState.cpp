@@ -125,6 +125,9 @@ void widget_state::prune(const key_set& previous, const key_set& live) {
     std::erase_if(scroll_offsets, [&](const auto& entry) {
         return removed(entry.first);
     });
+    std::erase_if(cycler_pages, [&](const auto& entry) {
+        return removed(entry.first);
+    });
     std::erase_if(edits, [&](const auto& entry) {
         return removed(entry.first);
     });
@@ -134,6 +137,25 @@ void widget_state::prune(const key_set& previous, const key_set& live) {
     std::erase_if(local_writes, [&](const auto& entry) {
         return removed(entry.second.path);
     });
+}
+
+void widget_state::cycle(const frame& scene, std::string_view action) {
+    if (action.empty())
+        return;
+    const auto modal = modal_boundary(scene);
+    for (std::size_t index = 0; index < scene.controls.size(); ++index) {
+        const auto& control = scene.controls[index];
+        if (control.cycle_pages < 2 || !control.enabled || !within(scene, index, modal))
+            continue;
+        const auto next = string_property(control.properties, "next_sub_page_button_name");
+        const auto previous = string_property(control.properties, "prev_sub_page_button_name");
+        if (action != next && action != previous)
+            continue;
+        auto& current = cycler_pages.try_emplace(control.path, control.cycle_page).first->second;
+        const auto page = current % control.cycle_pages;
+        current = action == next ? (page + 1) % control.cycle_pages
+                                 : (page == 0 ? control.cycle_pages - 1 : page - 1);
+    }
 }
 
 void widget_state::set(std::string_view path, std::string_view key, value data) {

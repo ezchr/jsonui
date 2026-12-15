@@ -1,4 +1,5 @@
 #include "jsonui/detail/InputNavigation.hpp"
+#include "jsonui/detail/UiColor.hpp"
 #include "jsonui/detail/WidgetState.hpp"
 #include <algorithm>
 #include <cmath>
@@ -119,24 +120,34 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
                             clip, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
                             parent, n.scrollOffset, n.scrollRange});
     auto& control = out.controls.back();
+    if (n.IsImage() || n.IsLabel()) {
+        auto* color = control.properties.Find("color");
+        if (color)
+            *color = engine::ReadUiColor(*color, engine::WhiteUiColor(), true);
+        if (n.IsLabel())
+            if (auto* locked = control.properties.Find("locked_color"))
+                *locked = engine::ReadUiColor(*locked, color ? *color : engine::WhiteUiColor(), true);
+    }
     control.slider_start = n.sliderStart;
     control.slider_end = n.sliderEnd;
     control.slider_thumb = {n.sliderThumb[0], n.sliderThumb[1], n.sliderThumb[2], n.sliderThumb[3]};
     control.slider_vertical = n.sliderVertical;
     control.slider_progress_ratio = n.sliderProgressRatio;
     control.nine_slice_override = n.nineSliceOverride;
+    control.cycle_page = n.cyclePage;
+    control.cycle_pages = n.cyclePages;
     control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
     control.scroll_max = n.scrollMax;
     if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
         control.binding_specs = n.src->bindings;
     if (draw_subtree) {
         const bool outside = clipping && mask && outside_mask_for_batch(*mask, bounds);
-        if (clipping || n.type == "image" || n.type == "label" || n.type == "custom")
+        if (clipping || n.IsImage() || n.IsLabel() || n.type == "custom")
             clip_events.update(n, outside);
         if (!outside) {
-            if (n.type == "image")
+            if (n.IsImage())
                 out.draws.push_back({command_kind::image, index});
-            else if (n.type == "label")
+            else if (n.IsLabel())
                 out.draws.push_back({command_kind::label, index});
             else if (n.type == "custom")
                 out.draws.push_back({command_kind::custom, index});
@@ -511,7 +522,17 @@ void screen::set_services(services svc) {
     p->dirty = true;
 }
 
+void screen::evaluate_pending_sheet_updates() {
+    if (p->output.revision && !p->anim.pendingUpdates.empty() &&
+        std::ranges::any_of(p->anim.recs, [](const auto& entry) {
+            return !entry.second.sheets.empty() && !entry.second.finished;
+        }))
+        layout(p->output.viewport);
+}
+
 void screen::fire(std::string_view event) {
+    evaluate_pending_sheet_updates();
+    p->widgets.cycle(p->output, event);
     p->anim.Fire(std::string(event));
     p->dirty = true;
 }
@@ -533,6 +554,53 @@ std::vector<sound_event> screen::take_sounds() {
     return std::exchange(p->sounds, {});
 }
 
+bool screen::waiting_for_sprite_presentation() const {
+    return std::ranges::any_of(p->anim.recs, [](const auto& entry) {
+        const auto& rec = entry.second;
+        return (rec.needsPresentation && !rec.presentedAt) || rec.WaitingForSheetExtent();
+    });
+}
+
+bool screen::notify_sprites_rendered(std::size_t frame_revision, std::span<const presented_sprite> sprites) {
+    if (frame_revision != p->output.revision || sprites.empty() || !waiting_for_sprite_presentation())
+        return false;
+    std::unordered_map<std::string_view, bool> owners;
+    for (const auto& sprite : sprites) {
+        if (sprite.control_index >= p->output.controls.size())
+            continue;
+        const auto& node = p->output.controls[sprite.control_index];
+        const auto* renderer = node.properties.Find("renderer");
+        const bool panorama = node.type == "custom" && renderer && renderer->IsString() &&
+                              renderer->StringOrEmpty() == "panorama_renderer";
+        if (node.type != "image" && node.type != "image_cycler" && !panorama)
+            continue;
+        const auto clipped = detail::clipped_bounds(node);
+        if (clipped.width <= 0 || clipped.height <= 0)
+            continue;
+        const auto* allow_missing = node.properties.Find("allow_debug_missing_texture");
+        if (sprite.texture == presented_texture::missing_placeholder && allow_missing &&
+            !allow_missing->BoolOr(!allow_missing->IsInteger() || allow_missing->IntegerOr(1) != 0))
+            continue;
+        owners[node.path] |= sprite.texture == presented_texture::ready;
+    }
+    bool changed = false;
+    for (auto& [key, rec] : p->anim.recs) {
+        const auto owner = owners.find(rec.ownerKey);
+        if (owner == owners.end())
+            continue;
+        if (rec.needsPresentation && !rec.presentedAt) {
+            rec.presentedAt = p->anim.now;
+            changed = true;
+        }
+        if (owner->second && rec.WaitingForSheetExtent()) {
+            rec.sheets[rec.step].extentPresentedAt = p->anim.now;
+            changed = true;
+        }
+    }
+    p->dirty |= changed;
+    return changed;
+}
+
 void screen::set_control_property(std::string_view path, std::string_view property, value v) {
     if (!property.starts_with('#'))
         throw std::invalid_argument("jsonui: control property must start with #");
@@ -541,6 +609,8 @@ void screen::set_control_property(std::string_view path, std::string_view proper
 }
 
 void screen::apply_input(const std::vector<input_event>& events) {
+    if (!events.empty())
+        evaluate_pending_sheet_updates();
     for (const auto& event : events) {
         for (auto& write : p->widgets.apply(p->output, event)) {
             if (write.collection.empty()) {
@@ -558,8 +628,10 @@ void screen::apply_input(const std::vector<input_event>& events) {
             });
         }
         if ((event.phase == input_phase::activate || event.phase == input_phase::change) &&
-            !event.action.empty())
+            !event.action.empty()) {
+            p->widgets.cycle(p->output, event.action);
             p->anim.Fire(event.action);
+        }
         if (event.phase == input_phase::focus) {
             // Scroll views keep the focused control inside their viewport (gamepad/keyboard navigation).
             const auto& controls = p->output.controls;
@@ -616,7 +688,11 @@ void screen::update(double dt) {
         throw std::invalid_argument("jsonui: invalid elapsed time");
     if (!std::isfinite(p->anim.now + dt))
         throw std::invalid_argument("jsonui: elapsed time overflow");
-    p->anim.now += dt;
+    const double end = p->anim.now + dt;
+    p->anim.explicitUpdates = true;
+    if (end > p->anim.now && (p->dirty || p->anim.animating))
+        p->anim.pendingUpdates.push_back({p->anim.now, end});
+    p->anim.now = end;
     if (dt > 0 && p->anim.animating)
         p->dirty = true;
 }
@@ -649,6 +725,7 @@ const frame& screen::layout(extent viewport) {
     if (!svc.fonts && !svc.textWidth)
         svc.fonts = p->fonts;
     svc.guiScale = p->gui_scale;
+    svc.cyclerPages = &p->widgets.cycler_pages;
     svc.contentGeneration = p->content_generation;
 
     bindings stateScratch, overrideScratch;
@@ -780,7 +857,8 @@ const frame& screen::layout(extent viewport) {
         return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
     });
     p->dirty = false;
-    ++p->evaluations;
+    p->anim.pendingUpdates.clear();
+    p->output.revision = ++p->evaluations;
     return p->output;
 }
 

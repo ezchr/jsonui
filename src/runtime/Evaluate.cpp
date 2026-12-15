@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <unordered_map>
 
 namespace jsonui::engine::layout {
@@ -104,6 +105,41 @@ int Evaluator::ReadCollectionSize(const std::string& name) const {
     if (collectionSizes.size() < 4096)
         collectionSizes.emplace(name, count);
     return count;
+}
+
+void Evaluator::ResolveCycler(LNode& n) {
+    const bool text = n.type == "label_cycler";
+    if (!text && n.type != "image_cycler")
+        return;
+    Volatile();
+    n.cyclePage = n.cyclePages = 0;
+    const auto* entries = n.Get(text ? "text_labels" : "images");
+    if (!entries || !entries->IsArray())
+        return;
+    const auto valid = [text](const json::Value& entry) {
+        if (text)
+            return true;
+        const auto* path = entry.Find("texture_path");
+        return path && path->IsString() && !path->StringOrEmpty().empty();
+    };
+    n.cyclePages = static_cast<std::size_t>(std::ranges::count_if(entries->ArrayOrEmpty(), valid));
+    if (n.cyclePages == 0)
+        return;
+    if (services.cyclerPages) {
+        if (const auto page = services.cyclerPages->find(n.instanceKey); page != services.cyclerPages->end())
+            n.cyclePage = page->second % n.cyclePages;
+    }
+    auto pages = entries->ArrayOrEmpty() | std::views::filter(valid);
+    const auto& page = *std::next(pages.begin(), static_cast<std::ptrdiff_t>(n.cyclePage));
+    if (text) {
+        n.p.Set("text", json::Value(page.IsBool() ? (page.BoolOr() ? "true" : "false") : page.StringOr("")));
+    } else {
+        n.p.Set("texture", *page.Find("texture_path"));
+        const auto* system = page.Find("texture_file_system");
+        const auto provider = system ? system->StringOr("") : std::string();
+        n.p.Set("texture_file_system",
+                json::Value(provider.empty() ? std::string(default_texture_file_system) : provider));
+    }
 }
 
 std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
@@ -392,6 +428,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             visible = true;
     }
     n->visible = visible;
+    ResolveCycler(*n);
     if (services.anim) {
         const detail::hashed_view key(n->instanceKey);
         if (n->memo)
@@ -452,7 +489,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->memo->ownLayer = n->layer - parentLayer;
     }
 
-    if (n->type == "label") {
+    if (n->IsLabel()) {
         n->text = ResolveText(*n, vars);
     } else if (n->type == "edit_box") {
         if (const auto* field = n->bag.Find("#property_field"); field && field->IsString())
@@ -551,7 +588,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         ResolveProps(*n, vars, true);
         n->enabled = parentEnabled && n->Bool("enabled", true);
 
-        if (n->type == "label")
+        if (n->IsLabel())
             n->text = ResolveText(*n, vars);
         bool nowVisible = true;
         if (const json::Value* v = n->p.Find("visible"))

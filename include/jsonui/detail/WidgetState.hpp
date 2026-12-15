@@ -24,6 +24,7 @@ class widget_state {
     std::unordered_map<std::string, engine::Vars> properties;
     std::unordered_map<std::string, engine::Vars> overrides;
     std::unordered_map<std::string, float> scroll_offsets;
+    std::unordered_map<std::string, std::size_t> cycler_pages;
     std::unordered_map<std::string, int> radio_selection;
 
     struct edit_session {
@@ -38,6 +39,7 @@ class widget_state {
     std::vector<binding_write> apply(const frame& scene, const input_event& event);
     using key_set = std::unordered_set<hashed_view, hashed_view_hash, hashed_view_equal>;
     void prune(const key_set& previous, const key_set& live);
+    void cycle(const frame& scene, std::string_view action);
     void set(std::string_view path, std::string_view key, value data);
     std::vector<std::string> external_write(std::string_view name, std::string_view collection = {});
 

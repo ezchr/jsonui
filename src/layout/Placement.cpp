@@ -203,7 +203,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
             }
         }
     }
-    if (n.type == "label" && UsesKind(hd, Term::Default) && w > 0 && w != n.textMeasureWrap &&
+    if (n.IsLabel() && UsesKind(hd, Term::Default) && w > 0 && w != n.textMeasureWrap &&
         (w + 0.001f < n.textWidth || (n.textMeasureWrap > 0 && w > n.textMeasureWrap && n.textLines > 1))) {
         float measuredWidth = 0, measuredHeight = 0;
         MeasureLabel(n, w, measuredWidth, measuredHeight);
@@ -239,7 +239,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
 void Evaluator::Place(LNode& n, float ax, float ay) {
     n.ax = ax;
     n.ay = ay;
-    if (n.type == "label")
+    if (n.IsLabel())
         WrapFinal(n);
     std::vector<LNode*> live;
     for (auto& k : n.kids)

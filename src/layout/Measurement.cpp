@@ -62,7 +62,7 @@ void Evaluator::SizeSpecs(LNode& n, Dim& w, Dim& h) const {
         Term hundred{Term::Pct, 100, 1};
         Term def{Term::Default, 0, 1};
 
-        const bool intrinsic = n.type == "label";
+        const bool intrinsic = n.IsLabel();
         (void)fill;
         if (n.type == "grid")
             hundred.kind = Term::PctChildren;
@@ -108,7 +108,7 @@ void Evaluator::MeasureLabel(LNode& n, float wrap, float& iw, float& ih) {
 
 void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fillW, float sibW,
                           float& iw, float& ih) {
-    if (n.type == "label") {
+    if (n.IsLabel()) {
         DimContext c;
         c.parent = pw;
         c.fill = fillW;
@@ -134,7 +134,7 @@ void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fil
         MeasureLabel(n, wrap, iw, ih);
         return;
     }
-    if (n.type == "image") {
+    if (n.IsImage()) {
         int tw = 0, th = 0;
         const std::string tex = n.Str("texture");
         if (!tex.empty()) {

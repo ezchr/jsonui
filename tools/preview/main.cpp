@@ -574,7 +574,12 @@ EXPORT uint8_t* jsonui_preview_render(unsigned width, unsigned height, float sca
         options.gui_scale = scale;
         options.time = time;
         options.custom_placeholders = guides != 0;
+        std::vector<presented_sprite> presented;
+        if (active->waiting_for_sprite_presentation())
+            options.presented_sprites = &presented;
         r.render_into(target, scene, options);
+        if (!presented.empty())
+            active->notify_sprites_rendered(scene.revision, presented);
         framebuffer.swap(target.rgba);
         last_stats = r.stats();
         return framebuffer.data();

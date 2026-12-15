@@ -7,6 +7,7 @@
 #include <jsonui/platform.hpp>
 #include <jsonui/text.hpp>
 #include <memory>
+#include <span>
 
 namespace jsonui {
 using bindings = engine::Vars;
@@ -147,6 +148,8 @@ class screen {
 
     animation_notifications take_animation_notifications();
     clip_notifications take_clip_notifications();
+    bool waiting_for_sprite_presentation() const;
+    bool notify_sprites_rendered(std::size_t frame_revision, std::span<const presented_sprite> sprites);
     // Sounds requested by input since the last call (host plays them).
     std::vector<sound_event> take_sounds();
 
@@ -162,6 +165,7 @@ class screen {
 
   private:
     friend class context;
+    void evaluate_pending_sheet_updates();
     struct impl;
     explicit screen(std::unique_ptr<impl>);
     std::unique_ptr<impl> p;
