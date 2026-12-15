@@ -771,8 +771,10 @@ class Builder {
 }
 
 std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference, const Vars& rootVars,
-                                BuildReport& report, bool deferFactories, const Vars* screenBindings) {
-    Builder builder(library, report, library.GlobalVariables(), deferFactories, screenBindings);
+                                BuildReport& report, bool deferFactories, const Vars* screenBindings,
+                                const Vars* environment) {
+    Builder builder(library, report, environment ? *environment : library.GlobalVariables(), deferFactories,
+                    screenBindings);
     const size_t dot = reference.find('.');
     const std::string ns = dot == std::string::npos ? "" : reference.substr(0, dot);
     const std::string name = dot == std::string::npos ? reference : reference.substr(dot + 1);
@@ -781,15 +783,17 @@ std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference
 }
 
 std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
-                                        BuildReport& report) {
-    Builder builder(library, report, library.GlobalVariables(), true);
+                                        BuildReport& report, const Vars* environment) {
+    Builder builder(library, report, environment ? *environment : library.GlobalVariables(), true);
     return builder.BuildDefinition(factory.key, factory.ns, vars, factory.parentPath, factory.depth);
 }
 
-std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report) {
+std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report,
+                                     const Vars* environment) {
     if (!factory.attempted) {
         factory.attempted = true;
-        factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : Vars{}, report);
+        factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : Vars{}, report,
+                                               environment);
         factory.vars.reset();
     }
     return factory.compiled;

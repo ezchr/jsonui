@@ -145,6 +145,7 @@ class screen {
     // Physical pixels per GUI unit; affects text alignment snapping.
     void set_gui_scale(float scale);
     bool set_input_mode(input_mode mode);
+    void set_ui_profile(ui_profile profile);
     void fire(std::string_view event);
 
     animation_notifications take_animation_notifications();

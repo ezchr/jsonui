@@ -338,6 +338,7 @@ async function addPack(entries, name) {
         throw Error('No supported UI or resource-pack files found');
     let total = 0;
     let count = 0;
+    let hasUiArchive = false;
     const textures = [], documents = [];
     for (const entry of files) {
         const relative = entry.path;
@@ -354,13 +355,14 @@ async function addPack(entries, name) {
         if (canonical && canonical !== relative) write(`${pack}/${canonical}`, data);
         if (/^ui\/.*\.json$/i.test(relative))
             documents.push(relative);
+        hasUiArchive ||= relative === '__brarchive/ui.brarchive' || relative.startsWith('__brarchive/ui/');
         if (/^textures\/.*\.(png|tga)$/i.test(relative))
             textures.push(relative.replace(/\.(png|tga)$/i, ''));
         if (++count % 50 === 0)
             status(`Importing ${name}: ${count}/${files.length} files`);
     }
     roots.splice(1, 0, pack);
-    if (documents.length) {
+    if (documents.length || hasUiArchive) {
         definitionRoots.unshift(pack);
         uiFiles.set(pack, documents.sort());
     }
@@ -1170,8 +1172,9 @@ stage.addEventListener('wheel', event => {
         return;
     event.preventDefault();
     // One wheel notch scrolls the view by its scroll_speed (GUI units).
-    const notches = event.deltaMode === 1 ? event.deltaY / 3 : event.deltaMode === 2 ? event.deltaY * 3 : event.deltaY / 100;
-    inputResult(call('scroll', 'string', ['number', 'number', 'number'], [...point(event), notches]));
+    const scale = event.deltaMode === 1 ? 1 / 3 : event.deltaMode === 2 ? 3 : 1 / 100;
+    inputResult(call('scroll_axes', 'string', ['number', 'number', 'number', 'number'],
+        [...point(event), event.deltaX * scale, event.deltaY * scale]));
 }, { passive: false });
 async function run(task) {
     if (busy)

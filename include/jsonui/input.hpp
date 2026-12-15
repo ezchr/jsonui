@@ -79,6 +79,7 @@ class input_router {
     // Selects (true) or deselects (false) the focused edit box for typing.
     std::vector<input_event> select_edit(const frame& scene, bool selected);
     std::vector<input_event> scroll(const frame& scene, float x, float y, float amount);
+    std::vector<input_event> scroll(const frame& scene, float x, float y, float horizontal, float vertical);
     // A controller/keyboard button (e.g. "button.menu_exit") going down or up: routes it through the
     // global and focused button_mappings of the screen, honouring scope, handle_select,
     // handle_deselect and consume_event.

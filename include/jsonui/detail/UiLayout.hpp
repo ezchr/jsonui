@@ -329,6 +329,7 @@ struct LNode {
     float scrollTrackTop = 0, scrollTrackHeight = 0, scrollMax = 0;
     float scrollTrackX = 0, scrollTrackWidth = 0;
     float scrollOffset = 0, scrollRange = 0;
+    float scrollViewportLength = 0;
     bool scrollContent = false;
     bool scrollHorizontal = false;
     float sliderStart = 0, sliderEnd = 0;
@@ -388,8 +389,11 @@ std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const 
 // collections, variables, widget state) did not change, instead of rebuilding the whole tree.
 class EvaluationCache {
   public:
-    void Reset() noexcept {
-        tree_.reset();
+    void Reset() {
+        if (retainRetired && tree_)
+            retired_.push_back(std::move(tree_));
+        else
+            tree_.reset();
         root_ = nullptr;
     }
 

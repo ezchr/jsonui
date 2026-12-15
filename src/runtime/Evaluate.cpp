@@ -1216,7 +1216,7 @@ const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices
                        cache.anim_ != services.anim || (services.anim && services.anim->rootKey != rootKey) ||
                        cache.rootKey_ != rootKey || cache.guiScale_ != services.guiScale;
     if (fresh)
-        cache.tree_.reset();
+        cache.Reset();
     cache.root_ = &root;
     cache.generation_ = services.contentGeneration;
     cache.guiScale_ = services.guiScale;

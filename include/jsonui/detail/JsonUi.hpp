@@ -179,10 +179,11 @@ struct BuildReport {
 
 std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference, const Vars& rootVars,
                                 BuildReport& report, bool deferFactories = false,
-                                const Vars* screenBindings = nullptr);
-std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report);
+                                const Vars* screenBindings = nullptr, const Vars* environment = nullptr);
+std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report,
+                                     const Vars* environment = nullptr);
 std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
-                                        BuildReport& report);
+                                        BuildReport& report, const Vars* environment = nullptr);
 
 json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved = nullptr);

@@ -13,6 +13,20 @@ namespace jsonui {
 namespace {
 using library = engine::UiLibrary;
 
+input_mode initial_input_mode(const bindings& natives) {
+    const auto flag = [&](const char* name) {
+        const auto it = natives.find(name);
+        return it != natives.end() && it->second.BoolOr();
+    };
+    if (flag("$gamepad_and_mouse"))
+        return input_mode::gamepad_and_mouse;
+    if (flag("$game_pad"))
+        return input_mode::gamepad;
+    if (flag("$touch"))
+        return input_mode::touch;
+    return flag("$mouse") ? input_mode::keyboard_mouse : input_mode::none;
+}
+
 bool assign(bindings& map, std::string_view key, value v) {
     auto it = map.find(std::string(key));
     if (it != map.end()) {
@@ -122,6 +136,7 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
     auto& control = out.controls.back();
     control.scroll_content = n.scrollContent;
     control.scroll_horizontal = n.scrollHorizontal;
+    control.scroll_viewport_length = n.scrollViewportLength;
     if (n.IsImage() || n.IsLabel()) {
         auto* color = control.properties.Find("color");
         if (color)
@@ -228,6 +243,8 @@ struct screen::impl {
     std::shared_ptr<const font_system> fonts;
     float gui_scale = 1;
     input_mode mode = input_mode::keyboard_mouse;
+    bindings environmentOverrides;
+    bindings compiledGlobals;
     std::unordered_map<std::string, float> scroll_ranges;
     std::vector<sound_event> sounds;
     engine::AnimHost anim;
@@ -388,7 +405,12 @@ value context::definition_document(std::string_view reference) {
 }
 
 screen context::create_document(value document, std::string_view reference, bindings variables) {
-    auto lib = library::WithDocument(p->lib, std::move(document));
+    auto base = p->lib;
+    if (!base) {
+        base = std::make_shared<library>();
+        base->SetNativeVariables(p->natives);
+    }
+    auto lib = library::WithDocument(std::move(base), std::move(document));
     const auto dot = reference.find('.');
     if (dot == std::string_view::npos ||
         !lib->Find(std::string(reference.substr(0, dot)), std::string(reference.substr(dot + 1))))
@@ -399,6 +421,7 @@ screen context::create_document(value document, std::string_view reference, bind
     state->variables = std::move(variables);
     state->resources = p->resources;
     state->fonts = p->fonts;
+    state->mode = initial_input_mode(p->natives);
     return screen(std::move(state));
 }
 
@@ -415,6 +438,7 @@ screen context::create(std::string_view reference, bindings variables) {
     s->variables = std::move(variables);
     s->resources = p->resources;
     s->fonts = p->fonts;
+    s->mode = initial_input_mode(p->natives);
     return screen(std::move(s));
 }
 
@@ -526,8 +550,20 @@ bool screen::set_input_mode(input_mode mode) {
     if (p->mode == mode)
         return false;
     p->mode = mode;
-    p->dirty = true;
+    p->environmentOverrides.insert_or_assign("$mouse", value(mode == input_mode::keyboard_mouse));
+    p->environmentOverrides.insert_or_assign("$touch", value(mode == input_mode::touch));
+    p->environmentOverrides.insert_or_assign("$game_pad", value(mode == input_mode::gamepad));
+    p->environmentOverrides.insert_or_assign("$gamepad_and_mouse", value(mode == input_mode::gamepad_and_mouse));
+    p->compile_dirty = p->dirty = true;
     return true;
+}
+
+void screen::set_ui_profile(ui_profile profile) {
+    const bool pocket = profile == ui_profile::pocket;
+    if (assign(p->environmentOverrides, "$pocket_screen", value(pocket))) {
+        p->environmentOverrides.insert_or_assign("$desktop_screen", value(!pocket));
+        p->compile_dirty = p->dirty = true;
+    }
 }
 
 void screen::set_services(services svc) {
@@ -703,7 +739,11 @@ const frame& screen::layout(extent viewport) {
     if (p->compile_dirty) {
         p->report = {};
         p->cache.Reset();
-        p->tree = engine::BuildTree(*p->lib, p->reference, p->variables, p->report, true, &p->data.global);
+        p->compiledGlobals = p->lib->GlobalVariables();
+        for (const auto& [name, setting] : p->environmentOverrides)
+            p->compiledGlobals.insert_or_assign(name, setting);
+        p->tree = engine::BuildTree(*p->lib, p->reference, p->variables, p->report, true, &p->data.global,
+                                   &p->compiledGlobals);
         p->compile_dirty = false;
         p->dirty = true;
         ++p->compilations;
@@ -797,13 +837,13 @@ const frame& screen::layout(extent viewport) {
             };
     }
     svc.factoryTemplate = [this](engine::DeferredFactory& factory) {
-        return engine::CompileFactory(*p->lib, factory, p->report);
+        return engine::CompileFactory(*p->lib, factory, p->report, &p->compiledGlobals);
     };
     build_report specializedReport;
     svc.controlDiagnostics = &specializedReport.invalidControls;
     svc.specializedFactoryTemplate = [this, &specializedReport](const engine::DeferredFactory& factory,
                                                                const engine::Vars& vars) {
-        return engine::SpecializeFactory(*p->lib, factory, vars, specializedReport);
+        return engine::SpecializeFactory(*p->lib, factory, vars, specializedReport, &p->compiledGlobals);
     };
     auto fallback = svc.animDef;
     svc.animDef = [this, fallback](const std::string& name, const std::string& ns) {

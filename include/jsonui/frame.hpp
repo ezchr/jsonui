@@ -40,6 +40,7 @@ struct control {
     float scroll_range = 0;
     bool scroll_content = false;
     bool scroll_horizontal = false;
+    float scroll_viewport_length = 0;
 
     float slider_start = 0, slider_end = 0;
     rect slider_thumb;

@@ -9,6 +9,7 @@
 
 namespace jsonui {
 using value = json::Value;
+enum class ui_profile { classic, pocket };
 enum class input_mode { none, keyboard_mouse, touch, gamepad, gamepad_and_mouse, motion_controller };
 
 template <std::size_t N> struct fixed_string {

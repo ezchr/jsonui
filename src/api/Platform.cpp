@@ -119,6 +119,7 @@ engine::Vars native_variables(platform profile) {
     flag("$touch", t.touch);
     flag("$mouse", t.mouse);
     flag("$game_pad", t.gamepad);
+    flag("$gamepad_and_mouse", false);
     flag("$gamepad_supported", true);
     flag("$keyboard_and_mouse_supported", !t.console || t.xbox);
     flag("$touch_supported", t.touch);
@@ -132,6 +133,7 @@ engine::Vars native_variables(platform profile) {
     flag("$console_edition", t.console);
     flag("$education_edition", t.edu);
     flag("$osx_edition", false);
+    flag("$build_platform_UWP", false);
     flag("$is_android", t.android);
     flag("$is_ios", t.ios);
     flag("$apple_os", t.ios);
@@ -148,6 +150,7 @@ engine::Vars native_variables(platform profile) {
     flag("$psvr", false);
     flag("$is_holographic", false);
     flag("$is_mobile_vr", false);
+    flag("$is_reality_mode", false);
     flag("$is_chromebook", false);
     flag("$is_win10_arm", false);
     flag("$is_windows_10_mobile", false);

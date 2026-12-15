@@ -204,24 +204,29 @@ std::vector<input_event> input_router::drag(const frame& scene, capture& held, f
         return out;
     }
     if (held.kind == capture_kind::pan && c->type == "scroll_view") {
+        const auto displacement = c->scroll_horizontal ? x - held.start_x : y - held.start_y;
         const float offset =
-            std::clamp(static_cast<float>(held.last_value) - (y - held.start_y), 0.f, c->scroll_range);
+            std::clamp(static_cast<float>(held.last_value) - displacement, 0.f, c->scroll_range);
         held.moved = true;
         if (std::abs(offset - c->scroll_offset) <= 1.e-5f)
             return {};
         return {change(*c, "#scroll_offset", value(double(offset)), held.event.pointer, x, y)};
     }
-    if (held.kind == capture_kind::scrollbar && c->scroll_track.height > 0) {
+    if (held.kind == capture_kind::scrollbar) {
         const auto* scroll = owner(scene, c, "scroll_view");
-        const float travel = c->scroll_track.height - c->bounds.height;
-        if (!scroll || travel <= 0 || c->scroll_max <= 0)
+        const bool horizontal = c->scroll_horizontal;
+        const float trackLength = horizontal ? c->scroll_track.width : c->scroll_track.height;
+        if (!scroll || trackLength <= 0 || c->scroll_max <= 0)
             return {};
-        const float offset =
-            std::clamp((y - held.offset - c->scroll_track.y) / travel, 0.f, 1.f) * c->scroll_max;
+        const float position = horizontal ? x : y;
+        const float delta = position - std::exchange(held.offset, position);
+        const float contentLength = c->scroll_max + c->scroll_viewport_length;
+        const double offset = std::clamp(held.last_value + delta * (contentLength / trackLength),
+                                         0.0, double(c->scroll_max));
         if (std::abs(offset - held.last_value) <= 1.e-5)
             return {};
         held.last_value = offset;
-        return {change(*scroll, "#scroll_offset", value(double(offset)), held.event.pointer, x, y)};
+        return {change(*scroll, "#scroll_offset", value(offset), held.event.pointer, x, y)};
     }
     return {};
 }
@@ -258,9 +263,24 @@ std::vector<input_event> input_router::press(const frame& scene, int pointer, fl
                                                  : x - (thumb.x + thumb.width * .5f);
             }
         } else if (held.kind == capture_kind::scrollbar) {
-            held.offset = c->bounds.contains(x, y) ? y - c->bounds.y : c->bounds.height * .5f;
-            if (const auto* scroll = owner(scene, c, "scroll_view"))
+            const bool horizontal = c->scroll_horizontal;
+            held.offset = horizontal ? x : y;
+            if (const auto* scroll = owner(scene, c, "scroll_view")) {
                 held.last_value = scroll->scroll_offset;
+                if (!c->bounds.contains(x, y)) {
+                    const auto& track = c->scroll_track;
+                    const float distance = held.offset - (horizontal ? track.x : track.y);
+                    const float length = horizontal ? track.width : track.height;
+                    const float fraction = length > .5f ? distance / length : 1.f;
+                    const float viewportLength = c->scroll_viewport_length;
+                    const auto offset = std::clamp(fraction * (c->scroll_max + viewportLength) - viewportLength * .5f,
+                                                   0.f, c->scroll_max);
+                    if (offset != held.last_value) {
+                        held.last_value = offset;
+                        events.push_back(change(*scroll, "#scroll_offset", value(double(offset)), pointer, x, y));
+                    }
+                }
+            }
         }
         events.push_back(held.event);
         auto& stored = captures_.insert_or_assign(pointer, std::move(held)).first->second;
@@ -608,6 +628,11 @@ std::vector<input_event> input_router::button(const frame& scene, std::string_vi
 }
 
 std::vector<input_event> input_router::scroll(const frame& scene, float x, float y, float amount) {
+    return scroll(scene, x, y, 0, amount);
+}
+
+std::vector<input_event> input_router::scroll(const frame& scene, float x, float y, float horizontal,
+                                             float vertical) {
     const auto modal = detail::modal_boundary(scene);
     const control* best = nullptr;
     for (std::size_t i = 0; i < scene.controls.size(); ++i) {
@@ -616,14 +641,13 @@ std::vector<input_event> input_router::scroll(const frame& scene, float x, float
             c.bounds.contains(x, y) && c.clip.contains(x, y) && (!best || c.layer >= best->layer))
             best = &c;
     }
-    if (!best || !std::isfinite(amount))
+    if (!best)
         return {};
-    float speed = 15;
-    if (const auto* v = best->properties.Find("scroll_speed");
-        v && v->IsNumber() && std::isfinite(v->NumberOr()))
-        speed = static_cast<float>(v->NumberOr());
+    const auto amount = best->scroll_horizontal ? horizontal : vertical;
+    if (!std::isfinite(amount) || amount == 0)
+        return {};
     auto result = event(*best, input_phase::scroll, 0, x, y);
-    result.wheel = amount * speed;
+    result.wheel = amount;
     return {std::move(result)};
 }
 
