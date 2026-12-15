@@ -142,6 +142,75 @@ void Evaluator::ResolveCycler(LNode& n) {
     }
 }
 
+std::unique_ptr<LNode> Evaluator::InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
+                                                      const Vars* vars, bool parentVisible,
+                                                      std::string_view generatedScope, int index) {
+    const auto collection = grid.Str("collection_name");
+    auto inner = collections;
+    if (!collection.empty())
+        inner.push_back(Row(collection, index));
+    const auto scope = collection.empty()
+                           ? GeneratedKey(generatedScope, "grid", grid.id, std::to_string(index))
+                           : std::string(generatedScope);
+    return Instantiate(*grid.src->gridTemplate, inner, vars, grid.layer, grid.descendantAlpha, grid.enabled,
+                       parentVisible && grid.visible, nullptr, false, scope);
+}
+
+void Evaluator::ForgetGridItem(const LNode& child) {
+    for (const auto& descendant : child.kids)
+        ForgetGridItem(*descendant);
+    fittedGrids.erase(&child);
+    if (auto* anim = services.anim) {
+        anim->liveInstances.erase(detail::hashed_view(child.instanceKey));
+        anim->evaluatedAnimationOwners.erase(detail::hashed_view(child.instanceKey));
+    }
+}
+
+void Evaluator::FitGridChildren(LNode& grid, FittedGrid& fit, float width, float height) {
+    if (fit.limit == 0)
+        return;
+    // Instantiate generated children inside the same ancestor scopes as authored children.
+    std::vector<NameScope> ancestors;
+    ancestors.reserve(fit.ancestors.size());
+    NameScope* parent = nullptr;
+    for (const auto* owner : std::views::reverse(fit.ancestors))
+        parent = &ancestors.emplace_back(NameScope{parent, owner});
+    NameScope scope{parent, &grid};
+    ScopeGuard guard{activeScope, scope};
+    const auto append = [&] {
+        auto item = InstantiateGridItem(grid, fit.collections, &fit.variables, fit.parentVisible,
+                                        fit.generatedScope, static_cast<int>(fit.count));
+        if (!item)
+            return false;
+        if (!services.hostWidgetPresentation)
+            ApplyWidgetVisuals(*item);
+        grid.kids.insert(grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + fit.count), std::move(item));
+        ++fit.count;
+        return true;
+    };
+    if (fit.count == 0 && !append())
+        return;
+    auto& first = *grid.kids[fit.first];
+    Measure(first, width, height, kUnknown, kUnknown, kUnknown, kUnknown);
+    const bool vertical = GridVertical(grid);
+    const float extent = vertical ? height : width;
+    const float step = vertical ? first.h : first.w;
+    const auto desired = static_cast<std::size_t>(
+        std::isfinite(extent) && step > 0
+            ? std::clamp(std::floor(extent / step), 1.f, static_cast<float>(fit.limit))
+            : 1.f);
+    if (fit.count > desired) {
+        const auto start = grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + desired);
+        const auto end = grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + fit.count);
+        for (auto it = start; it != end; ++it)
+            ForgetGridItem(**it);
+        grid.kids.erase(start, end);
+        fit.count = desired;
+    }
+    while (fit.count < desired && append()) {
+    }
+}
+
 std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                               const std::vector<Collection>& outerCollections,
                                               const Vars* factoryVars, int parentLayer, float inheritedAlpha,
@@ -604,37 +673,39 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     }
 
     if (node.gridTemplate) {
-        int cols = 1, rows = 1;
+        int cols = 0, rows = 0;
         GridDimensions(*n, cols, rows);
-        const std::string collection = n->Str("collection_name");
-        int count = std::max(0, cols * rows);
-        if (!collection.empty())
-            count = std::min(count, CollectionSize(collection));
-
-        if (const std::string rescale = n->Str("grid_rescaling_type");
-            rescale == "horizontal" || rescale == "vertical") {
-            int maxItems = -1;
-            if (const json::Value* m = n->bag.Find("#maximum_grid_items"); m && m->IsNumber())
-                maxItems = static_cast<int>(std::clamp(m->NumberOr(0), -1.0, 16384.0));
-            else if (const json::Value* m = n->p.Find("maximum_grid_items"); m && m->IsNumber())
-                maxItems = static_cast<int>(std::clamp(m->NumberOr(0), -1.0, 16384.0));
+        const auto collection = n->Str("collection_name");
+        const auto rescale = n->Str("grid_rescaling_type");
+        const auto direction = n->Str("grid_fill_direction");
+        const bool rescaling = rescale == "horizontal" || rescale == "vertical";
+        const bool fitted = !rescaling && (direction == "horizontal" || direction == "vertical") &&
+                            !node.props.Find("grid_dimension_binding");
+        const int available = collection.empty() ? 16384 : std::clamp(CollectionSize(collection), 0, 16384);
+        int count = std::min(cols * rows, available);
+        if (rescaling) {
+            const auto* limit = n->bag.Find("#maximum_grid_items");
+            if (!limit || !limit->GetIf<std::int64_t>())
+                limit = n->Get("maximum_grid_items");
+            const auto* integer = limit ? limit->GetIf<std::int64_t>() : nullptr;
+            const auto maxItems = integer ? std::clamp(*integer, std::int64_t{-1}, std::int64_t{16384}) : -1;
             if (collection.empty())
-                count = std::max(0, maxItems);
+                count = static_cast<int>(std::max<std::int64_t>(0, maxItems));
             else
-                count = maxItems >= 0 ? std::min(maxItems, CollectionSize(collection))
-                                      : CollectionSize(collection);
+                count = maxItems < 0 ? available : std::min(static_cast<int>(maxItems), available);
         }
-        count = std::clamp(count, 0, 16384);
-        n->kids.reserve(n->kids.size() + static_cast<size_t>(count));
-        for (int i = 0; i < count; i++) {
-            std::vector<Collection> inner = collections;
-            if (!collection.empty())
-                inner.push_back(Row(collection, i));
-            const auto scope = collection.empty()
-                                   ? GeneratedKey(generatedScope, "grid", n->id, std::to_string(i))
-                                   : std::string(generatedScope);
-            addKid(Instantiate(*node.gridTemplate, inner, vars, n->layer, n->descendantAlpha, n->enabled,
-                               parentVisible && n->visible, nullptr, false, scope));
+        if (fitted) {
+            Volatile();
+            FittedGrid fit{collections, FlattenVars(vars), std::string(generatedScope), {},
+                           parentVisible, n->kids.size(), 0, available};
+            for (const auto* outer = scope.parent; outer; outer = outer->parent)
+                if (outer->owner)
+                    fit.ancestors.push_back(outer->owner);
+            fittedGrids.emplace(n.get(), std::move(fit));
+        } else {
+            n->kids.reserve(n->kids.size() + static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i)
+                addKid(InstantiateGridItem(*n, collections, vars, parentVisible, generatedScope, i));
         }
     }
     if (!node.factoryControls.empty()) {

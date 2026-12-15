@@ -28,6 +28,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.dependsW = n.dependsH = false;
     const bool isStack = n.type == "stack_panel";
     const bool isGrid = n.type == "grid";
+    const auto fit = fittedGrids.find(&n);
+    const bool fitted = fit != fittedGrids.end();
 
     Dim wd, hd;
     SizeSpecs(n, wd, hd);
@@ -55,8 +57,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = pw;
-        ch.defaultValue = ph;
+        cw.defaultValue = fitted ? kUnknown : pw;
+        ch.defaultValue = fitted ? kUnknown : ph;
         for (int pass = 0; pass < 2; ++pass) {
             cw.parentX = w;
             cw.parentY = h;
@@ -84,6 +86,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.needSibW = needsSiblingW;
     n.needSibH = needsSiblingH;
 
+    if (fitted)
+        FitGridChildren(n, fit->second, w, h);
     std::vector<LNode*> live;
     for (auto& k : n.kids)
         if (k->visible)
@@ -132,8 +136,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = pw;
-        ch.defaultValue = ph;
+        cw.defaultValue = fitted ? sumW : pw;
+        ch.defaultValue = fitted ? sumH : ph;
         cw.childrenMax = maxW;
         ch.childrenMax = maxH;
 

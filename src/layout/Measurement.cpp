@@ -18,30 +18,30 @@
 
 namespace jsonui::engine::layout {
 void Evaluator::GridDimensions(const LNode& n, int& cols, int& rows) const {
-    cols = rows = 1;
+    cols = rows = n.src && n.src->gridTemplate ? 0 : 1;
     const auto dimension = [](const json::Value& v) {
-        const double n = v.NumberOr(1);
-        return std::isfinite(n) ? static_cast<int>(std::clamp(n, 1.0, 16384.0)) : 1;
+        const double n = v.NumberOr(0);
+        return std::isfinite(n) ? static_cast<int>(std::clamp(n, 0.0, 16384.0)) : 0;
     };
-    if (const json::Value* d = n.Get("grid_dimensions"); d && d->IsArray() && d->ArrayOrEmpty().size() >= 2) {
-        cols = dimension(d->ArrayOrEmpty()[0]);
-        rows = dimension(d->ArrayOrEmpty()[1]);
+    if (const json::Value* d = n.Get("grid_dimensions"); d && d->IsArray()) {
+        cols = d->ArrayOrEmpty().empty() ? 0 : dimension(d->ArrayOrEmpty()[0]);
+        rows = d->ArrayOrEmpty().size() < 2 ? 0 : dimension(d->ArrayOrEmpty()[1]);
     }
     if (const json::Value* b = n.Get("grid_dimension_binding"); b) {
         json::Value v;
         if (b->IsArray())
             v = *b;
-        else if (b->IsString())
-            Global(b->StringOrEmpty(), v);
+        else if (b->IsString()) {
+            if (const auto* bound = n.bag.Find(b->StringOrEmpty()))
+                v = *bound;
+            else
+                Global(b->StringOrEmpty(), v);
+        }
         if (v.IsArray() && v.ArrayOrEmpty().size() >= 2) {
             cols = dimension(v.ArrayOrEmpty()[0]);
             rows = dimension(v.ArrayOrEmpty()[1]);
         }
     }
-    if (cols < 1)
-        cols = 1;
-    if (rows < 1)
-        rows = 1;
 }
 
 bool Evaluator::StackVertical(const LNode& n) {
@@ -327,6 +327,13 @@ bool Evaluator::KnownAtFirst(const Dim& d, float parent, float fill, float sib, 
 
 void Evaluator::GridShape(const LNode& n, const std::vector<LNode*>& live, float width, float height,
                           int& cols, int& rows) const {
+    if (const auto fit = fittedGrids.find(&n); fit != fittedGrids.end()) {
+        const auto count = static_cast<int>(fit->second.count);
+        const bool vertical = GridVertical(n);
+        cols = vertical ? 1 : count;
+        rows = vertical ? count : 1;
+        return;
+    }
     GridDimensions(n, cols, rows);
     const std::string rescale = n.Str("grid_rescaling_type");
     if ((rescale != "horizontal" && rescale != "vertical") || live.empty())
@@ -339,21 +346,27 @@ void Evaluator::GridShape(const LNode& n, const std::vector<LNode*>& live, float
     const int items = static_cast<int>(live.size());
     if (rescale == "horizontal") {
         if (itemW > 0 && Known(width) && width > 0)
-            cols = std::max(
-                1, static_cast<int>(std::clamp(std::floor((width + 0.01f) / itemW), 1.0f, 16384.0f)));
+            cols = static_cast<int>(std::clamp(std::floor((width + 0.01f) / itemW), 1.0f, 16384.0f));
+        cols = std::max(cols, 1);
         rows = (items + cols - 1) / cols;
     } else {
         if (itemH > 0 && Known(height) && height > 0)
-            rows = std::max(
-                1, static_cast<int>(std::clamp(std::floor((height + 0.01f) / itemH), 1.0f, 16384.0f)));
+            rows = static_cast<int>(std::clamp(std::floor((height + 0.01f) / itemH), 1.0f, 16384.0f));
+        rows = std::max(rows, 1);
         cols = (items + rows - 1) / rows;
     }
-    cols = std::max(cols, 1);
-    rows = std::max(rows, 1);
+}
+
+bool Evaluator::GridVertical(const LNode& grid) {
+    const auto rescale = grid.Str("grid_rescaling_type");
+    return rescale == "vertical" ||
+           (rescale != "horizontal" && grid.Str("grid_fill_direction") == "vertical");
 }
 
 bool Evaluator::GridCell(const LNode& grid, const LNode& child, size_t index, int cols, int rows, size_t& col,
                          size_t& row) {
+    if (cols == 0 || rows == 0)
+        return false;
     if (const auto* p = child.Get("grid_position"); p && p->IsArray() && p->ArrayOrEmpty().size() >= 2) {
         const double c = p->ArrayOrEmpty()[0].NumberOr(-1), r = p->ArrayOrEmpty()[1].NumberOr(-1);
 
@@ -368,7 +381,7 @@ bool Evaluator::GridCell(const LNode& grid, const LNode& child, size_t index, in
             return false;
         row = static_cast<size_t>(r);
         col = static_cast<size_t>(c);
-    } else if (grid.Str("grid_fill_direction") == "vertical") {
+    } else if (GridVertical(grid)) {
         row = index % static_cast<size_t>(rows);
         col = index / static_cast<size_t>(rows);
     } else {
@@ -384,6 +397,12 @@ void Evaluator::GridMetrics(LNode& n, const std::vector<LNode*>& live, float ava
     GridShape(n, live, availW, availH, cols, rows);
     colWidth.assign(static_cast<size_t>(cols), 0);
     rowHeight.assign(static_cast<size_t>(rows), 0);
+    if (const auto fit = fittedGrids.find(&n); fit != fittedGrids.end() && fit->second.count != 0) {
+        const auto& cell = *n.kids[fit->second.first];
+        std::ranges::fill(colWidth, cell.w);
+        std::ranges::fill(rowHeight, cell.h);
+        return;
+    }
     float cellW = 0, cellH = 0;
     bool hasPositioned = false;
     for (size_t i = 0; i < live.size(); ++i) {
@@ -396,7 +415,6 @@ void Evaluator::GridMetrics(LNode& n, const std::vector<LNode*>& live, float ava
         rowHeight[r] = std::max(rowHeight[r], live[i]->h);
         hasPositioned |= live[i]->Get("grid_position") != nullptr;
     }
-
     if (hasPositioned) {
         for (float& w : colWidth)
             if (w == 0)
@@ -430,8 +448,8 @@ void Evaluator::PlaceGrid(LNode& n, std::vector<LNode*>& live, float ax, float a
     if (!n.Str("collection_name").empty() && n.src && !n.src->gridTemplate) {
         int cols = 1, rows = 1;
         GridDimensions(n, cols, rows);
-        const float cellW = n.w / static_cast<float>(cols);
-        const float cellH = n.h / static_cast<float>(rows);
+        const float cellW = cols > 0 ? n.w / static_cast<float>(cols) : 0;
+        const float cellH = rows > 0 ? n.h / static_cast<float>(rows) : 0;
         for (size_t i = 0; i < live.size(); ++i) {
             size_t col = 0, row = 0;
             auto& child = *live[i];

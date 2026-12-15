@@ -178,6 +178,22 @@ class Evaluator {
     float AnimatedAlpha(const std::string& reference, std::string_view path) const;
 
     void GridDimensions(const LNode& n, int& cols, int& rows) const;
+    static bool GridVertical(const LNode& grid);
+    struct FittedGrid {
+        std::vector<Collection> collections;
+        Vars variables;
+        std::string generatedScope;
+        std::vector<const LNode*> ancestors;
+        bool parentVisible;
+        std::size_t first, count;
+        int limit;
+    };
+    std::unordered_map<const LNode*, FittedGrid> fittedGrids;
+    std::unique_ptr<LNode> InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
+                                               const Vars* vars, bool parentVisible,
+                                               std::string_view generatedScope, int index);
+    void ForgetGridItem(const LNode& child);
+    void FitGridChildren(LNode& grid, FittedGrid& fit, float width, float height);
 
     static bool StackVertical(const LNode& n);
 
