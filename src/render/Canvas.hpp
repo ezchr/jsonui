@@ -124,7 +124,7 @@ struct canvas {
 
     void textured(rect dst, rect src, const image& tex, irect clip, rgba tint, bool bilinear, bool grayscale,
                   sample_mode mode = sample_mode::color, float shear = 0) {
-        if (tex.empty() || src.width == 0 || src.height == 0 || dst.width <= 0 || dst.height <= 0 ||
+        if (tex.empty() || dst.width <= 0 || dst.height <= 0 ||
             tint.a <= 0)
             return;
         auto box = snap(dst);
@@ -140,10 +140,10 @@ struct canvas {
         const float sx0 = std::min(src.x, src.x + src.width), sx1 = std::max(src.x, src.x + src.width);
         const float sy0 = std::min(src.y, src.y + src.height), sy1 = std::max(src.y, src.y + src.height);
         const int tx0 = std::clamp(static_cast<int>(std::floor(sx0)), 0, tex.width - 1);
-        const int tx1 = std::clamp(static_cast<int>(std::ceil(sx1)) - 1, 0, tex.width - 1);
+        const int tx1 = std::clamp(static_cast<int>(std::ceil(sx1)) - 1, tx0, tex.width - 1);
         const int ty0 = std::clamp(static_cast<int>(std::floor(sy0)), 0, tex.height - 1);
-        const int ty1 = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, 0, tex.height - 1);
-        const float texel_px = pw / std::fabs(src.width);
+        const int ty1 = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, ty0, tex.height - 1);
+        const float texel_px = src.width == 0 ? pw : pw / std::fabs(src.width);
         // Common sprite path: unmodified point-sampled texture, no tint/filter/shear.
         // Preserve the exact source-over implementation for partially transparent pixels.
         if (!bilinear && !grayscale && mode == sample_mode::color && shear_px == 0 && tint.r == 1.f &&

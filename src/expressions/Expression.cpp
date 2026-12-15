@@ -1,53 +1,44 @@
 #include "jsonui/detail/UiExpr.hpp"
 
-#include <algorithm>
+#include <bit>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
-#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <string>
-#include <system_error>
 #include <unordered_map>
 
-// JSON UI expression language, matching the game's ExprToken grammar:
-//   operators  : or and | = < > <= >= | + - | * / | unary not + -
-//   operands   : 'text' "text", integer and real literals (numeric prefix: 5px -> 5),
-//                true/false, #binding, $variable, bare words (literal text)
-// `or` and `and` share the lowest precedence and associate left, as do the other binary levels.
-// Arithmetic on integers stays integral (overflow promotes to real); text participates through
-// concatenation (+), removal (-), precision formatting (*) and occurrence counting (/).
 namespace jsonui::engine {
 namespace {
 using Value = json::Value;
 constexpr size_t max_source = 65536;
-constexpr size_t max_tokens = 1024;
+constexpr size_t max_instructions = 1024;
 constexpr size_t max_depth = 64;
-constexpr size_t max_value_bytes = 65536;
-constexpr size_t max_total_bytes = 1024 * 1024;
+constexpr size_t max_strings = 1024 * 1024;
 
-enum class Op : uint8_t {
-    constant,
+enum class Op {
+    literal,
     binding,
     variable,
-    group,
-    logical_or,
-    logical_and,
-    equal,
-    less,
-    greater,
-    less_equal,
-    greater_equal,
+    positive,
+    negate,
+    logical_not,
     add,
     subtract,
     multiply,
     divide,
-    positive,
-    negative,
-    logical_not
+    modulo,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    logical_and,
+    logical_or
 };
 
 struct Instruction {
@@ -55,324 +46,228 @@ struct Instruction {
     Value operand;
 };
 
-struct Program {
-    std::vector<Instruction> code;
-    size_t stack = 0;
-};
+using Program = std::vector<Instruction>;
 
-int precedence(Op op) {
-    switch (op) {
-    case Op::group:
-        return 0;
-    case Op::logical_or:
-    case Op::logical_and:
-        return 1;
-    case Op::equal:
-    case Op::less:
-    case Op::greater:
-    case Op::less_equal:
-    case Op::greater_equal:
-        return 2;
-    case Op::add:
-    case Op::subtract:
-        return 3;
-    case Op::multiply:
-    case Op::divide:
-        return 4;
-    default:
-        return 5;
-    }
+std::int32_t SignedBits(std::uint32_t bits) {
+    return std::bit_cast<std::int32_t>(bits);
 }
 
-bool unary(Op op) {
-    return op == Op::positive || op == Op::negative || op == Op::logical_not;
+std::int32_t AsInteger(const Value& value) {
+    if (const auto integer = value.GetIf<std::int64_t>())
+        return SignedBits(static_cast<std::uint32_t>(*integer));
+    if (const auto integer = value.GetIf<std::uint64_t>())
+        return SignedBits(static_cast<std::uint32_t>(*integer));
+    return value.IsBool() && value.BoolOr() ? 1 : 0;
 }
 
-std::optional<Op> operator_token(std::string_view token) {
-    if (token == "or")
-        return Op::logical_or;
-    if (token == "and")
-        return Op::logical_and;
-    if (token == "not")
-        return Op::logical_not;
-    if (token == "=")
-        return Op::equal;
-    if (token == "<")
-        return Op::less;
-    if (token == ">")
-        return Op::greater;
-    if (token == "<=")
-        return Op::less_equal;
-    if (token == ">=")
-        return Op::greater_equal;
-    if (token == "+")
-        return Op::add;
-    if (token == "-")
-        return Op::subtract;
-    if (token == "*")
-        return Op::multiply;
-    if (token == "/")
-        return Op::divide;
-    return std::nullopt;
-}
-
-// Longest decimal prefix in from_chars "general" syntax: -?digits[.digits][(e|E)[+-]digits].
-// (Portable replacement for floating-point std::from_chars, which some standard libraries lack.)
-struct real_prefix {
-    std::size_t length = 0;
-    double value = 0;
-    bool out_of_range = false;
-};
-
-real_prefix parse_real(std::string_view s) {
-    std::size_t i = 0;
-    if (i < s.size() && s[i] == '-')
-        ++i;
-    const std::size_t digits_start = i;
-    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
-        ++i;
-    std::size_t mantissa = i - digits_start;
-    if (i < s.size() && s[i] == '.') {
-        std::size_t j = i + 1;
-        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j])))
-            ++j;
-        mantissa += j - i - 1;
-        if (mantissa > 0)
-            i = j;
-    }
-    if (mantissa == 0)
-        return {};
-    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
-        std::size_t j = i + 1;
-        if (j < s.size() && (s[j] == '+' || s[j] == '-'))
-            ++j;
-        const std::size_t exp_start = j;
-        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j])))
-            ++j;
-        if (j > exp_start)
-            i = j;
-    }
-    const std::string copy(s.substr(0, i));
-    real_prefix out;
-    out.length = i;
-    out.value = std::strtod(copy.c_str(), nullptr);
-    out.out_of_range = !std::isfinite(out.value);
-    return out;
-}
-
-bool next_token(std::string_view& input, bool operand, std::string_view& token) {
-    constexpr std::string_view separators{"()+-*/<>=!%'\" \t\r\n\v\f"};
-    const char first = input.front();
-    size_t length = 1;
-    if (first == '\'' || first == '"') {
-        const auto end = input.find(first, 1);
-        if (end == std::string_view::npos)
-            return false;
-        length = end + 1;
-    } else if ((first == '<' || first == '>') && input.size() > 1 && input[1] == '=') {
-        length = 2;
-    } else if (separators.find(first) == std::string_view::npos ||
-               (operand && first == '-' && input.size() > 1 &&
-                (std::isdigit(static_cast<unsigned char>(input[1])) || input[1] == '.'))) {
-        if (std::isdigit(static_cast<unsigned char>(first)) || first == '.' || first == '-') {
-            const auto prefix = parse_real(input);
-            if (prefix.length)
-                length = std::max(length, prefix.length);
-        }
-        const auto separator = input.find_first_of(separators, length);
-        length = separator == std::string_view::npos ? input.size() : separator;
-    }
-    token = input.substr(0, length);
-    input.remove_prefix(length);
-    return true;
-}
-
-std::optional<Value> literal(std::string_view token) {
-    if (token.front() == '\'' || token.front() == '"')
-        return Value(std::string(token.substr(1, token.size() - 2)));
-    const char* end = token.data() + token.size();
-    std::int64_t integer{};
-    const auto integral = std::from_chars(token.data(), end, integer);
-    if (integral.ec == std::errc{} &&
-        (integral.ptr == end || (*integral.ptr != '.' && *integral.ptr != 'e' && *integral.ptr != 'E')))
-        return Value::Integer(integer);
-    const auto decimal = parse_real(token);
-    if (decimal.length) {
-        if (decimal.out_of_range)
-            return std::nullopt;
-        if (decimal.length == token.size() || integral.ec == std::errc::result_out_of_range ||
-            integral.ec != std::errc{})
-            return Value(decimal.value);
-    }
-    if (integral.ec == std::errc{})
-        return Value::Integer(integer);
-    if (token == "true" || token == "false")
-        return Value(token == "true");
-    return Value(std::string(token));
-}
-
-std::shared_ptr<const Program> compile(std::string_view source) {
-    if (source.size() > max_source)
-        return {};
-    auto program = std::make_shared<Program>();
-    std::vector<Op> operators;
-    size_t depth = 0, tokens = 0, stack = 0, constant_bytes = 0;
-    bool operand = true, after_unary = false;
-    const auto emit = [&] {
-        const auto op = operators.back();
-        operators.pop_back();
-        program->code.push_back({op, {}});
-        if (!unary(op))
-            --stack;
-    };
-    for (;;) {
-        const auto start = source.find_first_not_of(" \t\r\n\v\f");
-        if (start == std::string_view::npos)
-            break;
-        source.remove_prefix(start);
-        if (++tokens > max_tokens)
-            return {};
-        std::string_view token;
-        if (!next_token(source, operand && !after_unary, token))
-            return {};
-        if (token == "(") {
-            if (!operand || ++depth > max_depth)
-                return {};
-            operators.push_back(Op::group);
-            after_unary = false;
-        } else if (token == ")") {
-            if (operand || depth == 0)
-                return {};
-            while (operators.back() != Op::group)
-                emit();
-            operators.pop_back();
-            --depth;
-        } else if (auto op = operator_token(token)) {
-            if (operand) {
-                if (after_unary || (*op != Op::logical_not && *op != Op::add && *op != Op::subtract))
-                    return {};
-                if (*op == Op::add)
-                    *op = Op::positive;
-                if (*op == Op::subtract)
-                    *op = Op::negative;
-                after_unary = true;
-            } else {
-                if (*op == Op::logical_not)
-                    return {};
-                while (!operators.empty() && precedence(operators.back()) >= precedence(*op))
-                    emit();
-                operand = true;
-                after_unary = false;
-            }
-            operators.push_back(*op);
-        } else {
-            if (!operand || token == "!" || token == "%" || token == "=")
-                return {};
-            if ((token.front() == '#' || token.front() == '$') && token.size() == 1)
-                return {};
-            Value value;
-            Op kind = Op::constant;
-            if (token.front() == '#') {
-                kind = Op::binding;
-                value = Value(std::string(token));
-            } else if (token.front() == '$') {
-                kind = Op::variable;
-                value = Value(std::string(token));
-            } else {
-                auto parsed = literal(token);
-                if (!parsed)
-                    return {};
-                value = std::move(*parsed);
-                if (value.IsString()) {
-                    constant_bytes += value.StringOrEmpty().size();
-                    if (value.StringOrEmpty().size() > max_value_bytes || constant_bytes > max_total_bytes)
-                        return {};
-                }
-            }
-            program->code.push_back({kind, std::move(value)});
-            program->stack = std::max(program->stack, ++stack);
-            operand = false;
-            after_unary = false;
-        }
-    }
-    if (operand || depth)
-        return {};
-    while (!operators.empty())
-        emit();
-    return program;
-}
-
-bool truth(const Value& value) {
-    switch (value.GetType()) {
-    case Value::Type::Bool:
-        return value.BoolOr();
-    case Value::Type::Number:
-        return value.NumberOr() != 0;
-    case Value::Type::String:
-        return !value.StringOrEmpty().empty();
-    case Value::Type::Array:
-        return !value.ArrayOrEmpty().empty();
-    case Value::Type::Object:
-        return !value.ObjectOrEmpty().empty();
-    default:
-        return false;
-    }
-}
-
-bool integral(const Value& v) {
-    return v.IsInteger() || v.IsBool() || v.IsNull();
-}
-
-std::int64_t integer_of(const Value& v) {
-    if (v.IsInteger())
-        return v.IntegerOr();
-    return v.BoolOr() ? 1 : 0;
-}
-
-double numeric(const Value& value) {
+float AsFloat(const Value& value) {
     if (value.IsNumber())
-        return value.NumberOr();
-    if (value.IsBool())
-        return value.BoolOr() ? 1 : 0;
-    if (value.IsString()) {
-        std::string_view run = value.StringOrEmpty();
-        const auto start = run.find_first_not_of(" \t\r\n\v\f");
-        if (start == std::string_view::npos)
-            return 0;
-        run.remove_prefix(start);
-        if (run.starts_with('+'))
-            run.remove_prefix(1);
-        const auto parsed = parse_real(run);
-        return parsed.length && !parsed.out_of_range ? parsed.value : 0;
-    }
-    return 0;
+        return static_cast<float>(value.NumberOr());
+    return value.IsBool() && value.BoolOr() ? 1.0f : 0.0f;
 }
 
-std::string as_text(const Value& value) {
+bool IsFloat(const Value& value) {
+    return value.IsReal();
+}
+
+std::optional<std::int32_t> IntegerPrefix(std::string_view text) {
+    const auto start = text.find_first_not_of(" \t\r\n\f\v");
+    if (start == std::string_view::npos)
+        return {};
+    text.remove_prefix(start);
+    if (text.starts_with('+') && text.size() > 1 && text[1] >= '0' && text[1] <= '9')
+        text.remove_prefix(1);
+    std::int32_t value;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    return parsed.ec == std::errc{} ? std::optional(value) : std::nullopt;
+}
+
+std::optional<Value> NumberPrefix(const std::string& token) {
+    if (const auto integer = IntegerPrefix(token))
+        return Value(*integer);
+    errno = 0;
+    char* end = nullptr;
+    const auto* start = token.c_str();
+    const float number = std::strtof(start, &end);
+    if (end != start && errno != ERANGE)
+        return Value(static_cast<double>(number));
+    return {};
+}
+
+std::optional<bool> BooleanWord(std::string_view text) {
+    if (text.size() < 2 || text.size() > 5)
+        return {};
+    char lower[5];
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        lower[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    const std::string_view word(lower, text.size());
+    if (word == "true" || word == "yes")
+        return true;
+    if (word == "false" || word == "no")
+        return false;
+    return {};
+}
+
+std::string_view StringOperand(const Value& value) {
     if (value.IsString())
-        return value.StringOrEmpty();
+        return value.StringOrEmpty().c_str();
     if (value.IsBool())
         return value.BoolOr() ? "true" : "false";
     return {};
 }
 
-std::string concat_text(const Value& value) {
-    if (value.IsInteger())
-        return std::to_string(value.IntegerOr());
-    return as_text(value);
+bool ExpressionTruthy(const Value& value) {
+    if (value.IsString())
+        return !StringOperand(value).empty();
+    return Truthy(value);
 }
 
-std::optional<Value> finite(double number) {
-    if (!std::isfinite(number))
-        return std::nullopt;
-    return Value(number);
+bool token_char(char c) {
+    constexpr std::string_view delimiters = "$()*+-/<=>%&|!";
+    return c != '\0' && !std::isspace(static_cast<unsigned char>(c)) && !delimiters.contains(c);
 }
 
-Value occurrences(const std::string& text, const std::string& needle, bool remove) {
+class Compiler {
+  public:
+    explicit Compiler(std::string_view text) : text_(text) {
+    }
+
+    std::shared_ptr<const Program> compile() {
+        if (text_.size() > max_source || !expression(0, 0))
+            return {};
+        space();
+
+        while (pos_ < text_.size() && text_[pos_] == ')') {
+            ++pos_;
+            space();
+        }
+        if (pos_ != text_.size())
+            return {};
+        return std::make_shared<const Program>(std::move(program_));
+    }
+
+  private:
+    struct Operator {
+        std::string_view token;
+        Op op;
+        int precedence;
+        bool word;
+    };
+
+    static constexpr Operator operators[] = {
+        {"or", Op::logical_or, 1, true},   {"||", Op::logical_or, 1, false},
+        {"and", Op::logical_and, 1, true}, {"&&", Op::logical_and, 2, false},
+        {"==", Op::equal, 3, false},       {"!=", Op::not_equal, 3, false},
+        {"<=", Op::less_equal, 3, false},  {">=", Op::greater_equal, 3, false},
+        {"=", Op::equal, 3, false},        {"<", Op::less, 3, false},
+        {">", Op::greater, 3, false},      {"+", Op::add, 4, false},
+        {"-", Op::subtract, 4, false},     {"*", Op::multiply, 5, false},
+        {"/", Op::divide, 5, false},       {"%", Op::modulo, 5, false}};
+    std::string_view text_;
+    size_t pos_ = 0;
+    Program program_;
+
+    void space() {
+        while (pos_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[pos_])))
+            ++pos_;
+    }
+
+    bool match(std::string_view token, bool word = false) {
+        space();
+        if (!text_.substr(pos_).starts_with(token))
+            return false;
+        const auto end = pos_ + token.size();
+        if (word && end < text_.size() && token_char(text_[end]))
+            return false;
+        pos_ = end;
+        return true;
+    }
+
+    bool emit(Op op, Value operand = {}) {
+        if (program_.size() >= max_instructions)
+            return false;
+        program_.push_back({op, std::move(operand)});
+        return true;
+    }
+
+    bool expression(int precedence, size_t depth) {
+        if (depth > max_depth || !primary(depth))
+            return false;
+        for (;;) {
+            space();
+            const Operator* found = nullptr;
+            const auto before = pos_;
+            for (const auto& op : operators) {
+                if (match(op.token, op.word)) {
+                    found = &op;
+                    break;
+                }
+            }
+            if (!found || found->precedence < precedence) {
+                pos_ = before;
+                return true;
+            }
+            if (!expression(found->precedence + 1, depth + 1) || !emit(found->op))
+                return false;
+        }
+    }
+
+    bool primary(size_t depth) {
+        if (depth > max_depth)
+            return false;
+        if (match("not", true) || match("!"))
+            return primary(depth + 1) && emit(Op::logical_not);
+        if (match("-"))
+            return primary(depth + 1) && emit(Op::negate);
+        if (match("+"))
+            return primary(depth + 1) && emit(Op::positive);
+        if (match("("))
+            return expression(0, depth + 1) && match(")");
+        space();
+        if (pos_ == text_.size())
+            return false;
+        const char c = text_[pos_];
+        if (c == '\'' || c == '"') {
+            ++pos_;
+            std::string literal;
+            while (pos_ < text_.size() && text_[pos_] != c) {
+                char next = text_[pos_++];
+                if (next == '\\' && pos_ < text_.size() && (text_[pos_] == c || text_[pos_] == '\\'))
+                    next = text_[pos_++];
+                literal += next;
+            }
+            if (pos_ == text_.size())
+                return false;
+            ++pos_;
+            return emit(Op::literal, Value(std::move(literal)));
+        }
+        const auto start = pos_;
+        if (c == '$')
+            ++pos_;
+        while (pos_ < text_.size() && token_char(text_[pos_]))
+            ++pos_;
+        if (start == pos_)
+            return false;
+        std::string token(text_.substr(start, pos_ - start));
+        if (c == '#' || c == '$')
+            return token.size() > 1 && emit(c == '#' ? Op::binding : Op::variable, Value(std::move(token)));
+        if (token == "null")
+            return emit(Op::literal);
+        if (auto number = NumberPrefix(token))
+            return emit(Op::literal, std::move(*number));
+        if (const auto boolean = BooleanWord(token))
+            return emit(Op::literal, Value(*boolean));
+        return emit(Op::literal, Value(std::move(token)));
+    }
+};
+
+Value occurrences(std::string_view text, std::string_view needle, bool remove) {
     if (!remove && text.empty() && needle.empty())
         return Value::Integer(1);
     if (needle.empty() || needle.size() > text.size())
-        return remove ? Value(text) : Value::Integer(0);
+        return remove ? Value(std::string(text)) : Value::Integer(0);
     std::vector<size_t> prefix(needle.size());
     for (size_t i = 1, matched = 0; i < needle.size(); ++i) {
         while (matched && needle[i] != needle[matched])
@@ -403,201 +298,267 @@ Value occurrences(const std::string& text, const std::string& needle, bool remov
     return Value(std::move(rest));
 }
 
-Value format_operand(const std::string& spec, const Value& value) {
-    auto text = as_text(value);
-    if (!spec.starts_with("%.") || !spec.ends_with('s'))
-        return Value(std::move(text));
-    std::string_view digits = std::string_view(spec).substr(2);
-    const auto skip = digits.find_first_not_of(" \t\r\n\f\v");
-    digits.remove_prefix(skip == std::string_view::npos ? digits.size() : skip);
-    if (digits.starts_with('+'))
-        digits.remove_prefix(1);
-    std::uint64_t precision{};
-    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), precision);
-    if (parsed.ec == std::errc{} && parsed.ptr != digits.data() && precision < text.size())
-        text.resize(static_cast<size_t>(precision));
-    return Value(std::move(text));
-}
+struct Interpreter {
+    enum class Reference { none, from_value, from_text_result };
 
-std::optional<Value> arithmetic(Op op, const Value& left, const Value& right) {
-    const bool integer = integral(left) && integral(right);
-    const double x = numeric(left), y = numeric(right);
-    if (op == Op::divide && y == 0)
-        return left;
-    if (integer) {
-        constexpr auto Min = std::numeric_limits<std::int64_t>::min();
-        constexpr auto Max = std::numeric_limits<std::int64_t>::max();
-        const auto a = integer_of(left), b = integer_of(right);
+    struct Operand {
+        Value value;
+        Reference reference;
+
+        Operand(Value value = {}, Reference reference = Reference::none)
+            : value(std::move(value)), reference(reference) {
+        }
+
+        bool IsText() const {
+            return value.IsString() && reference != Reference::from_text_result;
+        }
+    };
+
+    static Operand ReadBinding(const std::string& name, const ExprEnv& env) {
+        if (!env.binding)
+            return Value(name);
+        Value value;
+        if (!env.binding(name, value))
+            return {};
+        const auto reference = value.IsString() && !value.IsLiteralString() && value.StringOrEmpty().starts_with('#')
+                                   ? Reference::from_value
+                                   : Reference::none;
+        return {std::move(value), reference};
+    }
+
+    static Operand ParseTextResult(std::string text) {
+        // The text-producing operators run their result through the operand parser again.
+        if (text.size() >= 2 && (text.front() == '\'' || text.front() == '"') && text.back() == text.front())
+            return Value(text.substr(1, text.size() - 2));
+        if (text.starts_with('#'))
+            return {Value(std::move(text)), Reference::from_text_result};
+        if (auto number = NumberPrefix(text))
+            return std::move(*number);
+        if (const auto boolean = BooleanWord(text))
+            return Value(*boolean);
+        return Value(std::move(text));
+    }
+
+    static Operand Format(std::string_view format, std::string_view text) {
+        if (!format.starts_with("%.") || !format.ends_with('s'))
+            return ParseTextResult(std::string(text));
+
+        format.remove_prefix(2);
+        const auto start = format.find_first_not_of(" \t\r\n\f\v");
+        if (start == std::string_view::npos)
+            return ParseTextResult(std::string(text));
+        format.remove_prefix(start);
+        if (format.starts_with('+'))
+            format.remove_prefix(1);
+        std::size_t count = 0;
+        const auto parsed = std::from_chars(format.data(), format.data() + format.size(), count);
+        if (parsed.ec == std::errc{})
+            text = text.substr(0, count);
+        return ParseTextResult(std::string(text));
+    }
+
+    static bool Equal(const Operand& left, const Operand& right) {
+        const auto& a = left.value;
+        const auto& b = right.value;
+        if (left.IsText() && right.IsText())
+            return StringOperand(a) == StringOperand(b);
+        if (left.IsText() || right.IsText())
+            return !ExpressionTruthy(a) && !ExpressionTruthy(b);
+        if (a.IsBool() || b.IsBool())
+            return ExpressionTruthy(a) == ExpressionTruthy(b);
+        return AsFloat(a) == AsFloat(b);
+    }
+
+    static bool Less(const Operand& left, const Operand& right) {
+        const auto& a = left.value;
+        const auto& b = right.value;
+        if (left.IsText() && right.IsText())
+            return StringOperand(a) < StringOperand(b);
+        if (left.IsText() || right.IsText())
+            return !ExpressionTruthy(a) && ExpressionTruthy(b);
+        return AsFloat(a) < AsFloat(b);
+    }
+
+    static std::string ConcatText(const Value& value) {
+        if (const auto integer = value.GetIf<std::int64_t>())
+            return std::to_string(*integer);
+        return std::string(StringOperand(value));
+    }
+
+    static Value Unary(Op op, const Value& value) {
+        if (op == Op::logical_not)
+            return Value(!ExpressionTruthy(value));
+        if (IsFloat(value)) {
+            const auto number = AsFloat(value);
+            return Value(static_cast<double>(op == Op::negate ? -number : number));
+        }
+        const auto number = AsInteger(value);
+        return Value(op == Op::negate ? SignedBits(0u - static_cast<std::uint32_t>(number)) : number);
+    }
+
+    static Operand Arithmetic(Op op, const Operand& first, const Operand& second) {
+        const auto& a = first.value;
+        const auto& b = second.value;
+        if (op == Op::divide && AsFloat(b) == 0)
+            return first;
+        if (IsFloat(a) || IsFloat(b)) {
+            const float x = AsFloat(a), y = AsFloat(b);
+            switch (op) {
+            case Op::add:
+                return Value(static_cast<double>(x + y));
+            case Op::subtract:
+                return Value(static_cast<double>(x - y));
+            case Op::multiply:
+                return Value(static_cast<double>(x * y));
+            case Op::divide:
+                return Value(static_cast<double>(x / y));
+            case Op::modulo:
+                return Value(y == 0 ? 0.0 : static_cast<double>(std::fmod(x, y)));
+            default:
+                return {};
+            }
+        }
+
+        const auto left = AsInteger(a), right = AsInteger(b);
+        const auto x = static_cast<std::uint32_t>(left), y = static_cast<std::uint32_t>(right);
         switch (op) {
         case Op::add:
-            if (!((b > 0 && a > Max - b) || (b < 0 && a < Min - b)))
-                return Value::Integer(a + b);
-            break;
+            return Value(SignedBits(x + y));
         case Op::subtract:
-            if (!((b < 0 && a > Max + b) || (b > 0 && a < Min + b)))
-                return Value::Integer(a - b);
-            break;
+            return Value(SignedBits(x - y));
         case Op::multiply:
-            if (b == 0)
-                return Value::Integer(0);
-            if (b > 0 && a <= Max / b && a >= Min / b)
-                return Value::Integer(a * b);
-            if (b == -1 && a != Min)
-                return Value::Integer(-a);
-            if (b < -1 && a >= Max / b && a <= Min / b)
-                return Value::Integer(a * b);
-            break;
+            return Value(SignedBits(x * y));
         case Op::divide:
-            if (!(a == Min && b == -1))
-                return Value::Integer(a / b);
-            break;
+            return Value(SignedBits(static_cast<std::uint32_t>(static_cast<std::int64_t>(left) / right)));
+        case Op::modulo:
+            return Value(right == 0 ? 0 : static_cast<std::int64_t>(left) % right);
         default:
-            return std::nullopt;
+            return {};
         }
     }
-    switch (op) {
-    case Op::add:
-        return finite(x + y);
-    case Op::subtract:
-        return finite(x - y);
-    case Op::multiply:
-        return finite(x * y);
-    case Op::divide:
-        return finite(x / y);
-    default:
-        return std::nullopt;
-    }
-}
 
-std::optional<Value> binary(Op op, const Value& left, const Value& right) {
-    const auto* a = left.IsString() ? &left.StringOrEmpty() : nullptr;
-    const auto* b = right.IsString() ? &right.StringOrEmpty() : nullptr;
-    switch (op) {
-    case Op::logical_or:
-        return Value(truth(left) || truth(right));
-    case Op::logical_and:
-        return Value(truth(left) && truth(right));
-    case Op::equal:
-        if (a && b)
-            return Value(*a == *b);
-        if (left.IsBool() || right.IsBool())
-            return Value(truth(left) == truth(right));
-        if (left.IsNull() || right.IsNull())
-            return Value(left.IsNull() && right.IsNull());
-        return Value(numeric(left) == numeric(right));
-    case Op::less:
-        return Value(a && b ? *a < *b : numeric(left) < numeric(right));
-    case Op::greater:
-        return Value(a && b ? *a > *b : numeric(left) > numeric(right));
-    case Op::less_equal:
-        return Value(a && b ? *a <= *b : numeric(left) <= numeric(right));
-    case Op::greater_equal:
-        return Value(a && b ? *a >= *b : numeric(left) >= numeric(right));
-    case Op::add:
-        if (a || b) {
-            auto first = concat_text(left);
-            const auto second = concat_text(right);
-            if (first.size() + second.size() > max_value_bytes)
-                return std::nullopt;
-            first += second;
-            return Value(std::move(first));
+    static Operand Binary(Op op, const Operand& left, const Operand& right) {
+        const auto& a = left.value;
+        const auto& b = right.value;
+        switch (op) {
+        case Op::add:
+            if (left.IsText() || right.IsText())
+                return ParseTextResult(ConcatText(a) + ConcatText(b));
+            return Arithmetic(op, left, right);
+        case Op::subtract:
+            if (left.IsText()) {
+                const auto text = StringOperand(a);
+                const auto cut = StringOperand(b);
+                if (cut.empty())
+                    return ParseTextResult(std::string(text));
+                auto result = occurrences(text, cut, true);
+                return ParseTextResult(std::move(result.As<std::string>()));
+            }
+            if (right.IsText())
+                return left;
+            return Arithmetic(op, left, right);
+        case Op::multiply:
+            if (left.IsText())
+                return Format(StringOperand(a), StringOperand(b));
+            if (right.IsText())
+                return left;
+            return Arithmetic(op, left, right);
+        case Op::divide:
+            if (left.IsText()) {
+                const auto text = StringOperand(a);
+                const auto needle = StringOperand(b);
+                return occurrences(text, needle, false);
+            }
+            if (right.IsText())
+                return a.IsNumber() && a.IsReal() ? Value(0.0) : Value(0);
+            return Arithmetic(op, left, right);
+        case Op::modulo:
+            return Arithmetic(op, left, right);
+        case Op::equal:
+            return Value(Equal(left, right));
+        case Op::not_equal:
+            return Value(!Equal(left, right));
+        case Op::less:
+            return Value(Less(left, right));
+        case Op::less_equal:
+            return Value(Less(left, right) || Equal(left, right));
+        case Op::greater:
+            return Value(Less(right, left));
+        case Op::greater_equal:
+            return Value(Less(right, left) || Equal(left, right));
+        case Op::logical_and:
+            return Value(ExpressionTruthy(a) && ExpressionTruthy(b));
+        case Op::logical_or:
+            return Value(ExpressionTruthy(a) || ExpressionTruthy(b));
+        default:
+            return {};
         }
-        break;
-    case Op::multiply:
-        if (a)
-            return format_operand(*a, right);
-        if (b)
-            return left;
-        break;
-    case Op::subtract:
-        if (a && b)
-            return occurrences(*a, *b, true);
-        if (a)
-            return left;
-        break;
-    case Op::divide:
-        if (a)
-            return occurrences(*a, as_text(right), false);
-        if (b)
-            return left.IsReal() ? Value(0.0) : Value::Integer(0);
-        break;
-    default:
-        return std::nullopt;
     }
-    return arithmetic(op, left, right);
-}
 
-std::optional<Value> apply_unary(Op op, const Value& value) {
-    if (op == Op::logical_not)
-        return Value(!truth(value));
-    if (value.IsInteger() || value.IsBool()) {
-        const auto integer = integer_of(value);
-        if (op == Op::positive)
-            return Value::Integer(integer);
-        if (integer != std::numeric_limits<std::int64_t>::min())
-            return Value::Integer(-integer);
-    }
-    return finite(op == Op::positive ? numeric(value) : -numeric(value));
-}
-
-bool run(const Program& program, const ExprEnv& env, Value& out) {
-    std::vector<Value> stack;
-    stack.reserve(program.stack + 1);
-    size_t bytes = 0;
-    const auto account = [&](const Value& v) {
-        if (v.IsNumber() && !std::isfinite(v.NumberOr()))
-            return false;
-        if (!v.IsString())
-            return true;
-        if (v.StringOrEmpty().size() > max_value_bytes)
-            return false;
-        bytes += v.StringOrEmpty().size();
-        return bytes <= max_total_bytes;
-    };
-    for (const auto& instruction : program.code) {
-        switch (instruction.op) {
-        case Op::constant:
-            stack.push_back(instruction.operand);
-            break;
-        case Op::binding:
-        case Op::variable: {
-            Value value;
-            const auto& lookup = instruction.op == Op::binding ? env.binding : env.variable;
-            if (!lookup || !lookup(instruction.operand.StringOrEmpty(), value))
-                return false;
-            if (value.IsArray() || value.IsObject())
-                return false;
-            stack.push_back(std::move(value));
-            break;
+    static bool Normalize(Value& value, size_t& copied) {
+        if (value.IsNumber()) {
+            value = IsFloat(value) ? Value(static_cast<double>(AsFloat(value))) : Value(AsInteger(value));
+            return std::isfinite(value.NumberOr());
         }
-        default: {
-            if (stack.empty())
-                return false;
-            auto right = std::move(stack.back());
-            stack.pop_back();
-            std::optional<Value> result;
-            if (unary(instruction.op))
-                result = apply_unary(instruction.op, right);
-            else {
+        return !value.IsString() ||
+               (value.StringOrEmpty().size() <= max_source && (copied += value.StringOrEmpty().size()) <= max_strings);
+    }
+
+    static bool Run(const Program& program, const ExprEnv& env, Value& out) {
+        std::vector<Operand> stack;
+        stack.reserve(16);
+        size_t copied = 0;
+        for (const auto& instruction : program) {
+            Operand next;
+            switch (instruction.op) {
+            case Op::literal:
+                next = instruction.operand;
+                break;
+            case Op::binding:
+                next = ReadBinding(instruction.operand.StringOrEmpty(), env);
+                if (next.value.IsNull())
+                    return false;
+                break;
+            case Op::variable:
+                if (!env.variable || !env.variable(instruction.operand.StringOrEmpty(), next.value))
+                    next.value = {};
+                else if (next.value.IsString()  &&
+                         next.value.StringOrEmpty().starts_with('#'))
+                    next = ReadBinding(next.value.StringOrEmpty(), env);
+                break;
+            case Op::positive:
+            case Op::negate:
+            case Op::logical_not:
                 if (stack.empty())
                     return false;
-                result = binary(instruction.op, stack.back(), right);
+                next = Unary(instruction.op, stack.back().value);
                 stack.pop_back();
+                break;
+            default:
+                if (stack.size() < 2)
+                    return false;
+                next = Binary(instruction.op, stack[stack.size() - 2], stack.back());
+                stack.pop_back();
+                stack.pop_back();
+                break;
             }
-            if (!result)
+            if (!Normalize(next.value, copied))
                 return false;
-            stack.push_back(std::move(*result));
-            break;
+            stack.push_back(std::move(next));
         }
-        }
-        if (!account(stack.back()))
+        if (stack.size() != 1)
             return false;
+        auto& result = stack.back();
+        if (result.reference != Reference::none) {
+            // Only a reference that survives reduction as the final operand is looked up here.
+            result = ReadBinding(result.value.StringOrEmpty(), env);
+            if (!Normalize(result.value, copied))
+                return false;
+        }
+        out = std::move(result.value);
+        return true;
     }
-    if (stack.size() != 1)
-        return false;
-    out = std::move(stack.back());
-    return true;
-}
+};
 
 std::shared_ptr<const Program> cached(std::string_view text) {
     struct Hash {
@@ -606,15 +567,61 @@ std::shared_ptr<const Program> cached(std::string_view text) {
     };
     thread_local std::unordered_map<std::string, std::shared_ptr<const Program>, Hash, std::equal_to<>> cache;
     if (text.size() > 1024)
-        return compile(text);
+        return Compiler(text).compile();
     if (auto it = cache.find(text); it != cache.end())
         return it->second;
-    auto program = compile(text);
+    auto program = Compiler(text).compile();
     if (cache.size() >= 4096)
         cache.clear();
     cache.emplace(std::string(text), program);
     return program;
 }
+}
+
+std::string ExpressionNumberLiteral(const json::Value& value) {
+    if (!IsFloat(value)) {
+        const auto integer = AsInteger(value);
+        // The magnitude of INT32_MIN would be parsed as a float before unary minus.
+        if (integer == std::numeric_limits<std::int32_t>::min())
+            return "(-2147483647 - 1)";
+        return std::to_string(integer);
+    }
+
+    const auto number = AsFloat(value);
+    if (!std::isfinite(number))
+        return "null";
+    if (std::fpclassify(number) == FP_SUBNORMAL) {
+        // Keep the parsed literal normal, then scale it back with an exact factor of 2^-24.
+        const auto scaled = Value(static_cast<double>(std::ldexp(number, 24)));
+        return "(" + ExpressionNumberLiteral(scaled) + " * .000000059604644775390625)";
+    }
+    // A leading dot bypasses the client's integer-prefix parser for substituted float operands.
+    char buffer[48];
+    const auto result =
+        std::to_chars(buffer, buffer + sizeof(buffer), std::abs(number), std::chars_format::scientific);
+    if (result.ec != std::errc{})
+        return "null";
+    const std::string_view repr(buffer, static_cast<size_t>(result.ptr - buffer));
+    const auto separator = repr.find('e');
+    auto tail = repr.substr(separator + 1);
+    if (tail.starts_with('+'))
+        tail.remove_prefix(1);
+    int exponent = 0;
+    std::from_chars(tail.data(), tail.data() + tail.size(), exponent);
+    const int scale = exponent + 1;
+
+    std::string literal = std::signbit(number) ? "-." : ".";
+    // A minus in an authored exponent starts a subtraction. Write small magnitudes in fixed notation.
+    if (scale < 0)
+        literal.append(static_cast<size_t>(-scale), '0');
+    literal += repr.front();
+    if (separator > 1)
+        literal += repr.substr(2, separator - 2);
+    if (scale > 0) {
+        literal += 'e';
+        literal += std::to_string(scale);
+    }
+    return literal;
 }
 
 bool IsExpression(std::string_view text) {
@@ -628,10 +635,13 @@ bool IsExpression(std::string_view text) {
 
 bool UsesBindings(std::string_view text) {
     char quote = 0;
-    for (const char c : text) {
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
         if (quote) {
             if (c == quote)
                 quote = 0;
+            else if (c == '\\' && i + 1 < text.size() && (text[i + 1] == quote || text[i + 1] == '\\'))
+                ++i;
             continue;
         }
         if (c == '\'' || c == '"') {
@@ -645,7 +655,21 @@ bool UsesBindings(std::string_view text) {
 }
 
 bool Truthy(const json::Value& v) {
-    return truth(v);
+    switch (v.GetType()) {
+    case json::Value::Type::Bool:
+        return v.BoolOr();
+    case json::Value::Type::Number:
+        return v.NumberOr() != 0.0;
+
+    case json::Value::Type::String:
+        return !v.StringOrEmpty().empty() && v.StringOrEmpty() != "false" && v.StringOrEmpty() != "0" && v.StringOrEmpty()[0] != '$';
+    case json::Value::Type::Array:
+        return !v.ArrayOrEmpty().empty();
+    case json::Value::Type::Object:
+        return !v.ObjectOrEmpty().empty();
+    default:
+        return false;
+    }
 }
 
 bool CompileExpression(std::string_view text) {
@@ -657,7 +681,7 @@ bool EvalExpression(std::string_view text, const ExprEnv& env, json::Value& out)
     if (text.size() > max_source)
         return false;
     const auto program = cached(text);
-    return program && run(*program, env, out);
+    return program && Interpreter::Run(*program, env, out);
 }
 
 std::vector<std::string> ChatVisibilityRules(const std::vector<json::Value>& bindings) {

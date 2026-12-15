@@ -7,6 +7,7 @@
 #include <jsonui/platform.hpp>
 #include <jsonui/text.hpp>
 #include <memory>
+#include <span>
 
 namespace jsonui {
 using bindings = engine::Vars;
@@ -19,6 +20,19 @@ using texture_sidecar = engine::TextureSidecar;
 struct collection_row {
     std::string identity;
     bindings properties;
+};
+
+struct clip_state_event {
+    std::string name;
+    std::string control_path;
+    std::string collection;
+    int index = -1;
+    bool clipped = false;
+};
+
+struct clip_notifications {
+    std::vector<clip_state_event> events;
+    std::size_t dropped = 0;
 };
 
 class screen;
@@ -50,6 +64,7 @@ class context {
     context& operator=(const context&) = delete;
 
     bool load_packs(std::vector<std::filesystem::path> roots);
+    bool load_packs(std::vector<std::filesystem::path> roots, texture_mounts mounts);
 
     bool load_pack(const std::filesystem::path& root) {
         return load_packs({root});
@@ -83,7 +98,7 @@ class context {
   private:
     struct impl;
     std::unique_ptr<impl> p;
-    bool load(std::vector<std::filesystem::path>, bool);
+    bool load(std::vector<std::filesystem::path>, bool, texture_mounts = {});
 };
 
 class screen {
@@ -129,13 +144,20 @@ class screen {
     void set_services(services svc);
     // Physical pixels per GUI unit; affects text alignment snapping.
     void set_gui_scale(float scale);
+    bool set_input_mode(input_mode mode);
+    void set_ui_profile(ui_profile profile);
     void fire(std::string_view event);
 
     animation_notifications take_animation_notifications();
+    clip_notifications take_clip_notifications();
+    bool waiting_for_sprite_presentation() const;
+    bool notify_sprites_rendered(std::size_t frame_revision, std::span<const presented_sprite> sprites);
     // Sounds requested by input since the last call (host plays them).
     std::vector<sound_event> take_sounds();
 
     void apply_input(const std::vector<input_event>& events);
+    // Returns edit selection and submission notifications in dispatch order.
+    std::vector<input_event> apply_input_and_collect(const std::vector<input_event>& events);
     void set_control_property(std::string_view path, std::string_view property, value v);
     void update(double elapsed_seconds);
     void invalidate();
@@ -147,6 +169,8 @@ class screen {
 
   private:
     friend class context;
+    void evaluate_pending_sheet_updates();
+    void apply_input_impl(const std::vector<input_event>& events, std::vector<input_event>* notifications);
     struct impl;
     explicit screen(std::unique_ptr<impl>);
     std::unique_ptr<impl> p;

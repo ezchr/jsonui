@@ -1,12 +1,13 @@
+#include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/JsonUi.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiReference.hpp"
 #include "jsonui/detail/layout/BindingOrder.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <deque>
-#include <jsonui/detail/FastHash.hpp>
 #include <optional>
 #include <utility>
 
@@ -14,39 +15,31 @@ namespace jsonui::engine {
 using reference::SplitName;
 
 namespace {
+constexpr std::array<std::string_view, 24> controlTypes{
+    "button", "collection_panel", "custom", "dropdown", "edit_box", "factory", "grid",
+    "grid_page_indicator", "image", "image_cycler", "input_panel", "label", "label_cycler",
+    "panel", "screen", "scrollbar_box", "scroll_track", "scroll_view", "selection_wheel", "slider",
+    "slider_box", "stack_panel", "toggle", "tooltip_trigger",
+};
+
 bool IsNameChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
 
 // Expression strings have no escape sequences, so a value is quoted with whichever quote it does not
 // contain; text containing both kinds becomes a parenthesized concatenation of safe pieces.
-std::string QuoteLiteral(const std::string& text) {
-    if (!text.contains('\''))
-        return "'" + text + "'";
-    if (!text.contains('"'))
-        return "\"" + text + "\"";
-    std::string out = "(";
-    std::string piece;
-    char quote = 0;
-    const auto flush = [&] {
-        if (!quote)
-            return;
-        if (out.size() > 1)
-            out += " + ";
-        out += quote + piece + quote;
-        piece.clear();
-        quote = 0;
-    };
-    for (char c : text) {
-        const char needed = c == '\'' ? '"' : c == '"' ? '\'' : 0;
-        if (needed && quote && quote != needed)
-            flush();
-        if (!quote)
-            quote = needed ? needed : '\'';
-        piece += c;
-    }
-    flush();
-    return out + ")";
+bool IsVariableName(std::string_view text) {
+    return text.size() > 1 && text.front() == '$' && std::all_of(text.begin() + 1, text.end(), [](char c) {
+               return IsNameChar(c) || c == '-';
+           });
+}
+
+std::string TemplateKey(std::string_view reference) {
+    if (reference.contains('@'))
+        return std::string(reference);
+    const auto dot = reference.find('.');
+    const auto name = dot == reference.npos ? reference : reference.substr(dot + 1);
+    return std::string(name) + "@" + std::string(reference);
 }
 
 std::string Literal(const json::Value& v, bool expression) {
@@ -54,12 +47,20 @@ std::string Literal(const json::Value& v, bool expression) {
     case json::Value::Type::Bool:
         return v.BoolOr() ? "true" : "false";
     case json::Value::Type::Number:
-        return v.Dump();
+        return expression ? ExpressionNumberLiteral(v) : v.Dump();
 
-    case json::Value::Type::String:
-        return expression && !(v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#')
-                   ? QuoteLiteral(v.StringOrEmpty())
-                   : v.StringOrEmpty();
+    case json::Value::Type::String: {
+        if (!expression || (!v.IsLiteralString() && v.StringOrEmpty().size() > 1 && v.StringOrEmpty()[0] == '#'))
+            return v.StringOrEmpty();
+        std::string quoted = "'";
+        for (const char c : v.StringOrEmpty()) {
+            if (c == '\\' || c == '\'')
+                quoted += '\\';
+            quoted += c;
+        }
+        quoted += '\'';
+        return quoted;
+    }
     case json::Value::Type::Null:
         return expression ? "null" : "";
     default:
@@ -74,10 +75,8 @@ class Scope {
   public:
     explicit Scope(const Vars& base) : base_(&base) {
     }
-
     explicit Scope(const Scope* parent) : parent_(parent) {
     }
-
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
@@ -92,38 +91,23 @@ class Scope {
         }
         return nullptr;
     }
-
     bool Contains(std::string_view name) const {
         return Find(name) != nullptr;
     }
-
     void Set(const std::string& name, json::Value value) {
         own_.insert_or_assign(name, std::move(value));
-    }
-
-    Vars Flatten() const {
-        Vars out = parent_ ? parent_->Flatten() : Vars{};
-        if (base_)
-            for (const auto& [k, v] : *base_)
-                out.insert_or_assign(k, v);
-        for (const auto& [k, v] : own_)
-            out.insert_or_assign(k, v);
-        return out;
     }
 
   private:
     struct Hash {
         using is_transparent = void;
-
         std::size_t operator()(std::string_view v) const noexcept {
             return detail::fast_string_hash{}(v);
         }
-
         std::size_t operator()(const detail::hashed_view& v) const noexcept {
             return v.hash;
         }
     };
-
     std::unordered_map<std::string, json::Value, Hash, detail::hashed_view_equal> own_;
     const Vars* base_ = nullptr;
     const Scope* parent_ = nullptr;
@@ -145,27 +129,56 @@ struct VarScope {
 
 json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
                            std::unordered_set<std::string>* unresolved, int depth) {
-    if (depth > 16)
+    if (depth > 16 || value.IsLiteralString())
         return value;
     switch (value.GetType()) {
     case json::Value::Type::String: {
         const std::string& s = value.StringOrEmpty();
         if (!s.contains('$'))
             return value;
-        if (s.size() > 1 && s[0] == '$' && std::all_of(s.begin() + 1, s.end(), [](char c) {
-                return IsNameChar(c);
-            })) {
-            const json::Value* found = vars.Find(s);
-            if (!found) {
+        if (IsVariableName(s)) {
+            if (const auto* found = vars.Find(s)) {
+                if (const auto* marker = found->Find("__string"); marker && marker->BoolOr(false)) {
+                    const auto* payload = found->Find("value");
+                    if (!payload || payload->IsNull())
+                        return value;
+                    const auto* raw = found->Find("__rawtext");
+                    auto result = *payload;
+                    if (!raw || !raw->BoolOr(false)) {
+                        for (int i = depth; i < 16 && result.IsString() && IsExpression(result.StringOrEmpty()); ++i) {
+                            const auto expression = SubstituteImpl(result, vars, unresolved, i + 1);
+                            if (!EvalExpression(expression.StringOrEmpty(), {}, result) || result.IsNull())
+                                return value;
+                        }
+                    }
+                    if (result.IsString())
+                        return json::Value::MakeLiteralString(std::move(result.As<std::string>()));
+                    return result;
+                }
+                return SubstituteImpl(*found, vars, unresolved, depth + 1);
+            }
+            if (!s.contains('-')) {
                 if (unresolved)
                     unresolved->insert(s);
                 return value;
             }
-            return SubstituteImpl(*found, vars, unresolved, depth + 1);
         }
         const bool expression = IsExpression(s);
         std::string out;
         for (size_t i = 0; i < s.size();) {
+            if (expression && (s[i] == '\'' || s[i] == '"')) {
+                const char quote = s[i];
+                const auto start = i++;
+                while (i < s.size()) {
+                    const char c = s[i++];
+                    if (c == quote)
+                        break;
+                    if (c == '\\' && i < s.size() && (s[i] == quote || s[i] == '\\'))
+                        ++i;
+                }
+                out.append(s, start, i - start);
+                continue;
+            }
             if (s[i] != '$') {
                 out += s[i++];
                 continue;
@@ -173,8 +186,18 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
             size_t j = i + 1;
             while (j < s.size() && IsNameChar(s[j]))
                 j++;
+            const json::Value* found = nullptr;
+            if (j < s.size() && s[j] == '-') {
+                size_t end = j + 1;
+                while (end < s.size() && (IsNameChar(s[end]) || s[end] == '-'))
+                    ++end;
+                found = vars.Find(s.substr(i, end - i));
+                if (found)
+                    j = end;
+            }
             const std::string name = s.substr(i, j - i);
-            const json::Value* found = name.size() > 1 ? vars.Find(name) : nullptr;
+            if (!found && name.size() > 1)
+                found = vars.Find(name);
             if (found) {
                 out += Literal(SubstituteImpl(*found, vars, unresolved, depth + 1), expression);
             } else {
@@ -200,8 +223,16 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
                 out.As<json::Value::Object>().emplace_back(member.first, member.second);
                 continue;
             }
-            out.As<json::Value::Object>().emplace_back(
-                member.first, SubstituteImpl(member.second, vars, unresolved, depth));
+            if (member.first == "factory_variables") {
+                const auto* list = &member.second;
+                for (int level = 0; level < 16 && list && list->IsString() &&
+                     list->StringOrEmpty().starts_with('$'); ++level)
+                    list = vars.Find(list->StringOrEmpty());
+                out.Set(member.first, list ? *list : json::Value());
+            } else {
+                out.As<json::Value::Object>().emplace_back(
+                    member.first, SubstituteImpl(member.second, vars, unresolved, depth));
+            }
         }
         return out;
     }
@@ -237,10 +268,18 @@ class Builder {
           screenBindings(screenBindings) {
     }
 
+    std::unique_ptr<Node> BuildDefinition(const std::string& key, const std::string& ns, const Vars& vars,
+                                          const std::string& parentPath, int depth) {
+        templateNamespace = ns;
+        const Scope scope(vars);
+        return BuildTemplate(key, scope, parentPath, depth);
+    }
+
     std::unique_ptr<Node>
-    Build(const std::string& key, const json::Value& overrides, const std::string& ns,
-          const Scope& parentVars, const std::string& parentPath, int depth,
-          const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr) {
+    Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Scope& parentVars,
+          const std::string& parentPath, int depth,
+          const std::vector<std::pair<std::string, const json::Value*>>* pending = nullptr,
+          bool updateTemplateNamespace = false) {
         if (depth > 64 || report.nodes >= 100000) {
             report.missingControls.insert("template expansion limit: " + key);
             return nullptr;
@@ -254,6 +293,8 @@ class Builder {
         }
         std::string ref;
         std::string name = SplitName(resolvedKey, &ref);
+        if (name.empty())
+            name = "{ui_control}";
         if (!ref.empty() && ref.contains('$')) {
             const json::Value resolved = Sub(json::Value(ref), parentVars, &report.unresolvedVariables);
             ref = resolved.StringOr("");
@@ -261,12 +302,12 @@ class Builder {
         if (!ref.empty() && ref[0] == '@')
             ref.erase(0, 1);
 
-        const std::string alternate = std::exchange(altNs, {});
         std::vector<Layer> layers;
-        std::string directNs;
         if (!ref.empty()) {
             std::unordered_set<std::string> visited;
-            ResolveChain(ref, ns, layers, 0, parentVars, visited, alternate, &directNs);
+            ResolveChain(ref, ns, layers, 0, parentVars, visited);
+            if (layers.empty() && !overrides.Find("type"))
+                return nullptr;
         }
         layers.push_back({&overrides, ns});
 
@@ -288,13 +329,10 @@ class Builder {
         if (!ref.empty()) {
             const size_t dot = ref.rfind('.');
             defName = dot == std::string::npos ? ref : ref.substr(dot + 1);
-            if (dot != std::string::npos)
+            if (dot != std::string::npos && dot != 0)
                 defNs = ref.substr(0, dot);
-            else if (!directNs.empty())
-                defNs = directNs;
         }
-        // Unqualified names inside this control resolve against the namespace of the reference that
-        // created it (the game's rule); the namespace of the file declaring a child is the fallback.
+        // The instantiated definition supplies the default namespace for inherited children.
         const std::string ownNs = defNs;
         const auto applyNested = [&](const std::string& lookupNs) {
             const auto* nested = library.Nested(lookupNs);
@@ -436,9 +474,31 @@ class Builder {
 
         json::Value substituted = json::Value::MakeObject();
         substituted.As<json::Value::Object>().reserve(propRefs.size());
-        for (const auto& [k, v] : propRefs)
-            substituted.As<json::Value::Object>().emplace_back(*k,
-                                                               Sub(*v, vars, &report.unresolvedVariables));
+        const json::Value* packedTexture = nullptr;
+        std::size_t texturePriority = 0;
+        for (const auto& [k, v] : propRefs) {
+            if (k->starts_with(reference::packedTexturePrefix)) {
+                const auto priorityText = std::string_view(*k).substr(reference::packedTexturePrefix.size());
+                std::size_t priority = 0;
+                const auto result = std::from_chars(priorityText.data(), priorityText.data() + priorityText.size(),
+                                                    priority);
+                if (result.ec == std::errc{} && result.ptr == priorityText.data() + priorityText.size() &&
+                    priority > texturePriority) {
+                    texturePriority = priority;
+                    packedTexture = v;
+                }
+                continue;
+            }
+            auto resolved = *k == "state_controls" ? *v : Sub(*v, vars, &report.unresolvedVariables);
+            substituted.As<json::Value::Object>().emplace_back(*k, std::move(resolved));
+        }
+        const auto* type = substituted.Find("type");
+        const auto* renderer = substituted.Find("renderer");
+        const auto kind = type ? type->StringOrEmpty() : std::string();
+        const bool usesSpriteTexture = kind == "image" || kind == "image_cycler" ||
+            (kind == "custom" && renderer && renderer->StringOrEmpty() == "panorama_renderer");
+        if (usesSpriteTexture && packedTexture && (substituted.Find("uv") || substituted.Find("uv_size")))
+            substituted.Set("texture", Sub(*packedTexture, vars, &report.unresolvedVariables));
         if (const json::Value* ignored = substituted.Find("ignored")) {
             json::Value value = *ignored;
             if (value.IsString() && IsExpression(value.StringOrEmpty()) &&
@@ -459,14 +519,33 @@ class Builder {
             }
         }
         node->props = std::move(substituted);
-        if (const json::Value* type = node->props.Find("type"))
-            node->type = type->StringOr("panel");
-        else
+        if (const auto* declaredType = node->props.Find("type")) {
+            node->type = declaredType->StringOrEmpty();
+            if (std::ranges::find(controlTypes, node->type) == controlTypes.end()) {
+                report.invalidControls.insert(ns + "." + node->path + ": invalid control type " +
+                                              declaredType->Dump());
+                return nullptr;
+            }
+        } else {
             node->type = "panel";
+        }
 
+        if (auto* states = node->props.Find("state_controls"))
+            *states = node->type == "selection_wheel" ? WheelStates(*states, vars)
+                                                      : Sub(*states, vars, &report.unresolvedVariables);
         for (const json::Value* b : bindingList) {
             node->bindings.push_back(Sub(*b, vars, &report.unresolvedVariables));
             node->bindingSignatures.push_back(node->bindings.back().Dump());
+        }
+
+        if (updateTemplateNamespace)
+            templateNamespace = defNs;
+        if (node->type == "grid" || node->type == "grid_page_indicator") {
+            if (const json::Value* tmpl = node->props.Find("grid_item_template");
+                tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
+                node->gridTemplate = BuildTemplate(TemplateKey(tmpl->StringOrEmpty()), vars,
+                                                   node->path, depth + 1);
+            }
         }
 
         for (const ChildEntry& entry : childList) {
@@ -474,7 +553,6 @@ class Builder {
             if (!childPatches.empty())
                 if (const auto it = childPatches.find(SplitName(entry.key)); it != childPatches.end())
                     childPending = it->second;
-            altNs = entry.ns;
             auto child = Build(entry.key, *entry.value, ownNs, vars, node->path, depth + 1,
                                childPending.empty() ? nullptr : &childPending);
             if (child)
@@ -493,23 +571,12 @@ class Builder {
                 node->children.push_back(std::move(child));
         }
 
-        if (node->type == "grid") {
-            if (const json::Value* tmpl = node->props.Find("grid_item_template");
-                tmpl && tmpl->IsString() && !tmpl->StringOrEmpty().empty()) {
-                std::string base = tmpl->StringOrEmpty();
-                if (base[0] == '@')
-                    base.erase(0, 1);
-                const size_t dot = base.find('.');
-                const std::string simple = dot == std::string::npos ? base : base.substr(dot + 1);
-                node->gridTemplate =
-                    Build(simple + "@" + base, json::Value::MakeObject(), ns, vars, node->path, depth + 1);
-            }
-        }
-
         std::unordered_map<std::string, std::shared_ptr<Node>> templates;
         std::unordered_map<std::string, std::shared_ptr<DeferredFactory>> deferredTemplates;
-        std::shared_ptr<const Vars> deferredScope;
-        const auto addTemplate = [&](const std::string& id, const std::string& key) {
+        const auto addTemplate = [&](const std::string& id, const std::string& reference) {
+            if (reference.empty() || reference.ends_with('@'))
+                return;
+            const auto key = TemplateKey(reference);
             if (deferFactories) {
                 auto& descriptor = deferredTemplates[key];
                 if (!descriptor) {
@@ -517,54 +584,40 @@ class Builder {
                     descriptor->key = key;
                     descriptor->ns = ns;
                     descriptor->parentPath = node->path;
-                    if (!deferredScope)
-                        deferredScope = std::make_shared<const Vars>(vars.Flatten());
-                    descriptor->vars = deferredScope;
+                    descriptor->vars = node->factoryVariables;
                     descriptor->depth = depth + 1;
                 }
                 node->factoryControls.push_back({id, {}, descriptor});
                 return;
             }
-            auto it = templates.find(key);
-            if (it == templates.end()) {
-                std::shared_ptr<Node> value =
-                    Build(key, json::Value::MakeObject(), ns, vars, node->path, depth + 1);
-                it = templates.emplace(key, std::move(value)).first;
-            }
-            if (it->second)
-                node->factoryControls.emplace_back(id, it->second);
+            auto [entry, added] = templates.try_emplace(key);
+            if (added)
+                entry->second = BuildTemplate(key, Scope(*node->factoryVariables), node->path, depth + 1);
+            if (entry->second)
+                node->factoryControls.emplace_back(id, entry->second);
         };
-        const auto parseFactory = [&](const json::Value& factory) {
-            if (const auto* ids = factory.Find("control_ids"); ids && ids->IsObject()) {
-                for (const auto& [id, value] : ids->ObjectOrEmpty()) {
-                    if (!value.IsString() || value.StringOrEmpty().empty())
-                        continue;
-                    std::string ref;
-                    std::string name = SplitName(value.StringOrEmpty(), &ref);
-                    if (ref.empty() && !name.empty()) {
-                        ref = name;
-                        if (const auto dot = name.find('.'); dot != std::string::npos)
-                            name = name.substr(dot + 1);
-                    }
-                    if (name.empty())
-                        name = id;
-                    addTemplate(id, name + "@" + ref);
+        if (const auto* factory = FactoryConfig(node->props, node->type)) {
+            const auto* name = factory->Find("control_name");
+            const auto* ids = factory->Find("control_ids");
+            if (name && name->IsString() && !name->StringOrEmpty().empty() &&
+                !name->StringOrEmpty().ends_with('@')) {
+                if (auto prototype = BuildTemplate(TemplateKey(name->StringOrEmpty()), vars, node->path, depth + 1))
+                    node->factoryControls.emplace_back(std::string(), std::move(prototype));
+            } else if (ids && ids->IsObject()) {
+                auto copied = std::make_shared<Vars>();
+                if (const auto* names = factory->Find("factory_variables"); names && names->IsArray()) {
+                    const VarScope scope{vars, &globals};
+                    for (const auto& variable : names->ArrayOrEmpty())
+                        if (variable.IsString() && variable.StringOrEmpty().starts_with('$') &&
+                            scope.Find(variable.StringOrEmpty()))
+                            copied->insert_or_assign(variable.StringOrEmpty(), Sub(variable, vars, nullptr));
                 }
+                node->factoryVariables = std::move(copied);
+                for (const auto& [id, value] : ids->ObjectOrEmpty())
+                    if (value.IsString())
+                        addTemplate(id, value.StringOrEmpty());
             }
-            if (const auto* n = factory.Find("control_name");
-                n && n->IsString() && !n->StringOrEmpty().empty()) {
-                std::string ref = n->StringOrEmpty();
-                if (ref[0] == '@')
-                    ref.erase(0, 1);
-                const auto dot = ref.find('.');
-                const auto name = dot == std::string::npos ? ref : ref.substr(dot + 1);
-                addTemplate(name, name + "@" + ref);
-            }
-        };
-        if (node->type == "factory")
-            parseFactory(node->props);
-        if (const auto* factory = node->props.Find("factory"); factory && factory->IsObject())
-            parseFactory(*factory);
+        }
 
         for (const auto& child : node->children) {
             if (node->ns != "hud" || node->name != "chat_panel")
@@ -595,7 +648,7 @@ class Builder {
     const Vars& globals;
     bool deferFactories;
     const Vars* screenBindings;
-    std::string altNs;
+    std::string templateNamespace;
 
     bool EvaluateScreenCondition(const std::string& expression, json::Value& result) const {
         if (!screenBindings)
@@ -667,9 +720,62 @@ class Builder {
         }
     }
 
+    json::Value WheelStates(const json::Value& authored, const Scope& vars) {
+        const VarScope outer{vars, &globals};
+        const auto* list = &authored;
+        for (int level = 0; level < 16 && list && list->IsString() && list->StringOrEmpty().starts_with('$'); ++level)
+            list = outer.Find(list->StringOrEmpty());
+        if (!list || !list->IsArray())
+            return Sub(authored, vars, &report.unresolvedVariables);
+        auto states = json::Value::MakeArray();
+        for (const auto& state : list->ArrayOrEmpty()) {
+            if (!state.IsObject())
+                continue;
+            if (const auto* ignored = state.Find("ignored")) {
+                const auto flag = Sub(*ignored, vars, &report.unresolvedVariables);
+                if (Truthy(flag))
+                    continue;
+            }
+            Scope local(&vars);
+            for (const auto& [key, declared] : state.ObjectOrEmpty())
+                if (key.starts_with('$') && !declared.IsNull())
+                    AssignVariable(local, key, declared);
+            if (const auto* conditional = state.Find("variables")) {
+                const auto entries = conditional->IsArray() ? std::span<const json::Value>(conditional->ArrayOrEmpty())
+                                                            : std::span<const json::Value>(conditional, 1);
+                for (const auto& entry : entries) {
+                    const auto* requiresValue = entry.Find("requires");
+                    if (!requiresValue)
+                        continue;
+                    auto condition = Sub(*requiresValue, local, &report.unresolvedVariables);
+                    if (condition.IsString() && IsExpression(condition.StringOrEmpty())) {
+                        json::Value result;
+                        if (!EvalExpression(condition.StringOrEmpty(), {}, result))
+                            continue;
+                        condition = std::move(result);
+                    }
+                    if (Truthy(condition))
+                        for (const auto& [key, declared] : entry.ObjectOrEmpty())
+                            if (key.starts_with('$'))
+                                AssignVariable(local, key, declared);
+                }
+            }
+            auto resolved = json::Value::MakeObject();
+            if (const auto* name = state.Find("control_name"))
+                resolved.Set("control_name", Sub(*name, local, &report.unresolvedVariables));
+            states.Push(std::move(resolved));
+        }
+        return states;
+    }
+
+    std::unique_ptr<Node> BuildTemplate(const std::string& key, const Scope& vars,
+                                        const std::string& parentPath, int depth) {
+        const auto ns = templateNamespace;
+        return Build(key, json::Value::MakeObject(), ns, vars, parentPath, depth, nullptr, true);
+    }
+
     void ResolveChain(const std::string& ref, const std::string& currentNs, std::vector<Layer>& out,
-                      int depth, const Scope& vars, std::unordered_set<std::string>& visited,
-                      const std::string& alternateNs = {}, std::string* resolvedNs = nullptr) {
+                      int depth, const Scope& vars, std::unordered_set<std::string>& visited) {
         if (depth > 64) {
             report.missingControls.insert("inheritance depth limit: " + ref);
             return;
@@ -678,22 +784,21 @@ class Builder {
         std::string name = ref;
         const size_t dot = ref.find('.');
         if (dot != std::string::npos) {
-            ns = ref.substr(0, dot);
+            if (dot != 0)
+                ns = ref.substr(0, dot);
             name = ref.substr(dot + 1);
         }
         const UiLibrary::Def* def = library.Find(ns, name);
-        if (!def && dot == std::string::npos && !alternateNs.empty() && alternateNs != ns)
-            def = library.Find(alternateNs, name);
-        if (!def && dot == std::string::npos)
-            def = library.Find("common", name);
-        if (def && resolvedNs)
-            *resolvedNs = def->ns;
         if (!def) {
             report.missingControls.insert(ns + "." + name);
             return;
         }
         if (!visited.insert(def->ns + "." + name).second) {
             report.missingControls.insert("cyclic inheritance: " + def->ns + "." + name);
+            return;
+        }
+        if (def->resolvedJson) {
+            out.push_back({def->resolvedJson, def->ns});
             return;
         }
         std::string parent;
@@ -717,23 +822,29 @@ class Builder {
 }
 
 std::unique_ptr<Node> BuildTree(UiLibrary& library, const std::string& reference, const Vars& rootVars,
-                                BuildReport& report, bool deferFactories, const Vars* screenBindings) {
-    Builder builder(library, report, library.GlobalVariables(), deferFactories, screenBindings);
+                                BuildReport& report, bool deferFactories, const Vars* screenBindings,
+                                const Vars* environment) {
+    Builder builder(library, report, environment ? *environment : library.GlobalVariables(), deferFactories,
+                    screenBindings);
     const size_t dot = reference.find('.');
     const std::string ns = dot == std::string::npos ? "" : reference.substr(0, dot);
     const std::string name = dot == std::string::npos ? reference : reference.substr(dot + 1);
-    const Scope vars(rootVars);
-    return builder.Build(name + "@" + reference, json::Value::MakeObject(), ns, vars, {}, 0);
+    Vars vars = rootVars;
+    return builder.BuildDefinition(name + "@" + reference, ns, vars, {}, 0);
 }
 
-std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report) {
+std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactory& factory, const Vars& vars,
+                                        BuildReport& report, const Vars* environment) {
+    Builder builder(library, report, environment ? *environment : library.GlobalVariables(), true);
+    return builder.BuildDefinition(factory.key, factory.ns, vars, factory.parentPath, factory.depth);
+}
+
+std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factory, BuildReport& report,
+                                     const Vars* environment) {
     if (!factory.attempted) {
         factory.attempted = true;
-        Builder builder(library, report, library.GlobalVariables(), true);
-        static const Vars none;
-        const Scope scope(factory.vars ? *factory.vars : none);
-        factory.compiled = builder.Build(factory.key, json::Value::MakeObject(), factory.ns, scope,
-                                         factory.parentPath, factory.depth);
+        factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : Vars{}, report,
+                                               environment);
         factory.vars.reset();
     }
     return factory.compiled;

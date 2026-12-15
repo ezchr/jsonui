@@ -13,6 +13,7 @@ struct ExprEnv {
 };
 
 bool IsExpression(std::string_view text);
+std::string ExpressionNumberLiteral(const json::Value& value);
 bool CompileExpression(std::string_view text);
 bool EvalExpression(std::string_view text, const ExprEnv& env, json::Value& out);
 bool Truthy(const json::Value& value);

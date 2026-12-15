@@ -27,6 +27,8 @@ struct render_options {
     const hud_state* hud = nullptr;
     // Pixels for renderers showing game-rendered content (items, models, profile pictures).
     host_image_provider host_images;
+    // Optional output for acknowledging visible sprite draws on the source frame.
+    std::vector<presented_sprite>* presented_sprites = nullptr;
 };
 
 struct render_stats {

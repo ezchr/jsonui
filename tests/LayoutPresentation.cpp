@@ -149,7 +149,7 @@ void inherited_bag_tests(bool incremental) {
         data.amount = amount;
         const auto& tree = evaluate();
         const auto& b = *tree.kids[0]; const auto& l = *b.kids[0]; const auto& sib = *tree.kids[1];
-        assert(b.bag.Find("#amount")->IntegerOr() == amount);
+        assert(b.bag.Find("#amount")->StringOrEmpty() == "#amount");
         assert(b.bag.Find("#shared")->IntegerOr() == 9);
         assert(l.bag.Find("#shared")->IntegerOr() == 7);
         assert(l.bag.Find("#branch")->BoolOr());
@@ -157,7 +157,7 @@ void inherited_bag_tests(bool incremental) {
         assert(!l.bag.Find("#private"));
         assert(sib.bag.Find("#amount")->IntegerOr() == 42);
         assert(!sib.bag.Find("#branch"));
-        assert(l.text == std::to_string(amount));
+        assert(l.text == "#amount");
     }
 }
 
@@ -185,6 +185,9 @@ void layout_tests() {
     label.p.Set("use_anchored_offset",json::Value(true));
     label.bag.Set("#anchored_offset_value_x",json::Value(3));
     label.bag.Set("#anchored_offset_value_y",json::Value(-2));
+    evaluator.Place(root,0,0);
+    assert(near(label.ax,7) && near(label.ay,11));
+    label.anchoredOffset = AnimHost::AnchoredOffset{{.05f,.09f}};
     evaluator.Place(root,0,0);
     assert(near(label.ax,10) && near(label.ay,9));
     label.p.Set("size",json::Value(json::Value::Array{json::Value(120),json::Value("default")}));

@@ -72,6 +72,9 @@ void install_services(screen& target) {
         auto asset = resources ? resources->texture(name) : std::nullopt;
         return asset ? asset->metadata.animation : std::shared_ptr<const engine::AsepriteAnimation>{};
     };
+    svc.textureAsset = [](std::string_view name, std::string_view provider) {
+        return resources ? resources->texture(name, provider) : std::nullopt;
+    };
     svc.localize = [](const std::string& key) {
         return resources ? resources->localize(key) : key;
     };
@@ -153,17 +156,19 @@ void activate(screen next, value data) {
 }
 
 const char* events(const std::vector<input_event>& list) {
-    active->apply_input(list);
+    auto notifications = active->apply_input_and_collect(list);
     auto result = value::MakeArray();
-    for (const auto& event : list) {
+    const auto append = [&](const input_event& event) {
         auto v = value::MakeObject();
         v.Set("phase", value(int(event.phase)));
         v.Set("path", value(event.path));
         v.Set("action", value(event.action));
         v.Set("index", value(event.index));
         v.Set("collection", value(event.collection));
-        if (!event.text.empty())
+        if (!event.text.empty() || event.phase == input_phase::text_submit)
             v.Set("text", value(event.text));
+        if (event.phase == input_phase::text_selection)
+            v.Set("value", event.data);
         if (event.command >= 0)
             v.Set("command", value(event.command));
         if (!event.property.empty()) {
@@ -171,7 +176,12 @@ const char* events(const std::vector<input_event>& list) {
             v.Set("value", event.data);
         }
         result.Push(std::move(v));
-    }
+    };
+    for (const auto& event : list)
+        if (event.phase != input_phase::text_submit)
+            append(event);
+    for (const auto& event : notifications)
+        append(event);
     return answer(std::move(result));
 }
 }
@@ -332,11 +342,12 @@ static const char* preview_frame(float width, float height, double dt, bool deta
                 continue;
             const auto* textureRef = draw.kind == command_kind::image ? c.properties.Find("texture") : nullptr;
             const auto texture = textureRef && textureRef->IsString() && resources
-                ? resources->texture(textureRef->StringOrEmpty()) : std::nullopt;
+                ? resources->texture(textureRef->StringOrEmpty(), texture_file_system(c.properties)) : std::nullopt;
             if (!detailed && draw.kind == command_kind::image && texture)
                 continue;
             auto node = value::MakeObject();
-            node.Set("kind", value(c.type));
+            node.Set("kind", value(draw.kind == command_kind::image ? "image" :
+                                  draw.kind == command_kind::label ? "label" : "custom"));
             node.Set("path", value(c.path));
             node.Set("bounds", array(c.bounds));
             node.Set("clip", array(c.clip));
@@ -362,6 +373,8 @@ static const char* preview_frame(float width, float height, double dt, bool deta
                     node.Set("texture", *textureRef);
                     if (texture) {
                         node.Set("file", value(texture->path.generic_string()));
+                        if (texture->path.empty())
+                            node.Set("archive_texture", value(texture->resource_path));
                         if (detailed) {
                             auto quads = value::MakeArray();
                             for (const auto& quad : sprite_geometry(c, *texture)) {
@@ -403,9 +416,13 @@ EXPORT const char* jsonui_preview_frame_compact(float width, float height, doubl
     return preview_frame(width, height, dt, false);
 }
 
-EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y) {
+EXPORT const char* jsonui_preview_pointer(int phase, int pointer, float x, float y, int touch) {
     if (!active)
         return nullptr;
+    if (phase == 0) {
+        if (active->set_input_mode(touch ? input_mode::touch : input_mode::keyboard_mouse))
+            events(::input.leave());
+    }
     const auto& scene = active->layout(viewport);
     if (phase == 0)
         return events(::input.press(scene, pointer, x, y));
@@ -450,10 +467,26 @@ EXPORT int jsonui_preview_text_focus() {
     return active && !::input.editing().empty();
 }
 
-EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
+static const char* preview_scroll(float x, float y, float horizontal, float vertical) {
     if (!active)
         return nullptr;
-    return events(::input.scroll(active->layout(viewport), x, y, amount));
+    const auto& scene = active->layout(viewport);
+    auto list = ::input.scroll(scene, x, y, horizontal, vertical);
+    for (auto& event : list) {
+        const auto control = std::ranges::find(scene.controls, event.path, &jsonui::control::path);
+        const auto* setting = control == scene.controls.end() ? nullptr : control->properties.Find("scroll_speed");
+        const float configured = setting ? static_cast<float>(setting->NumberOr(15)) : 15.f;
+        event.wheel *= std::isfinite(configured) ? configured : 15.f;
+    }
+    return events(list);
+}
+
+EXPORT const char* jsonui_preview_scroll(float x, float y, float amount) {
+    return preview_scroll(x, y, 0, amount);
+}
+
+EXPORT const char* jsonui_preview_scroll_axes(float x, float y, float horizontal, float vertical) {
+    return preview_scroll(x, y, horizontal, vertical);
 }
 
 EXPORT const char* jsonui_preview_edit_key(int key, int extend) {
@@ -495,17 +528,6 @@ EXPORT const char* jsonui_preview_selection() {
         break;
     }
     return response.c_str();
-}
-
-// Touch drag scrolling: a delta in GUI units applied to the scroll view under the point.
-EXPORT const char* jsonui_preview_pan(float x, float y, float delta) {
-    if (!active)
-        return nullptr;
-    const auto& scene = active->layout(viewport);
-    auto list = ::input.scroll(scene, x, y, 1);
-    for (auto& e : list)
-        e.wheel = delta;
-    return events(list);
 }
 
 EXPORT int jsonui_preview_platform(const char* name) {
@@ -574,7 +596,12 @@ EXPORT uint8_t* jsonui_preview_render(unsigned width, unsigned height, float sca
         options.gui_scale = scale;
         options.time = time;
         options.custom_placeholders = guides != 0;
+        std::vector<presented_sprite> presented;
+        if (active->waiting_for_sprite_presentation())
+            options.presented_sprites = &presented;
         r.render_into(target, scene, options);
+        if (!presented.empty())
+            active->notify_sprites_rendered(scene.revision, presented);
         framebuffer.swap(target.rgba);
         last_stats = r.stats();
         return framebuffer.data();

@@ -24,7 +24,13 @@ enum class input_phase {
     hover_enter,
     hover_leave,
     select,  // an edit box starts receiving text input
-    deselect // an edit box stops receiving text input (focus may remain)
+    deselect, // an edit box stops receiving text input (focus may remain)
+    text_submit,
+    text_selection,
+    scroll_gesture_begin,
+    scroll_gesture_move,
+    scroll_gesture_end,
+    scroll_gesture_cancel
 };
 
 // Text-editing commands for the selected edit box (game button.edit_* actions).
@@ -60,6 +66,8 @@ struct input_event {
     bool erase = false;
     int command = -1;    // edit_key for text events carrying an editing command
     bool extend = false; // extend the selection while moving the caret
+    bool replace_text = false;
+    bool place_caret = false;
 };
 
 class input_router {
@@ -70,14 +78,17 @@ class input_router {
     std::vector<input_event> release(const frame& scene, int pointer, float x, float y);
     std::vector<input_event> cancel(int pointer);
     std::vector<input_event> navigate(const frame& scene, focus_direction direction);
+    std::vector<input_event> analog(const frame& scene, float x, float y);
     std::vector<input_event> activate(const frame& scene);
     std::vector<input_event> text(const frame& scene, std::string_view text);
+    std::vector<input_event> replace_text(const frame& scene, std::string_view text);
     std::vector<input_event> backspace(const frame& scene);
     // Editing keys for the selected edit box; returns nothing when no edit box is selected.
     std::vector<input_event> key(const frame& scene, edit_key command, bool extend = false);
     // Selects (true) or deselects (false) the focused edit box for typing.
     std::vector<input_event> select_edit(const frame& scene, bool selected);
     std::vector<input_event> scroll(const frame& scene, float x, float y, float amount);
+    std::vector<input_event> scroll(const frame& scene, float x, float y, float horizontal, float vertical);
     // A controller/keyboard button (e.g. "button.menu_exit") going down or up: routes it through the
     // global and focused button_mappings of the screen, honouring scope, handle_select,
     // handle_deselect and consume_event.
@@ -96,22 +107,34 @@ class input_router {
   private:
     std::string focus_;
     std::string editing_;
-    std::string hover_;
+    std::vector<input_event> hover_;
     std::unordered_map<std::string, std::string> remembered_;
 
     enum class capture_kind { button, slider, scrollbar, pan };
+
+    struct scroll_capture {
+        std::string path;
+        bool direct_thumb;
+        float distance = 0;
+    };
 
     struct capture {
         input_event event;
         float offset = 0;
         double last_value = 0;
         float start_x = 0, start_y = 0;
-        bool moved = false;
+        float gesture_x = 0, gesture_y = 0;
+        bool swiped = false;
+        std::vector<scroll_capture> gestures;
         capture_kind kind = capture_kind::button;
     };
 
     std::unordered_map<int, capture> captures_;
     std::vector<input_event> focus(const frame& scene, const control* target);
+    void begin_gestures(const frame& scene, capture& held, const control* hit, int pointer, float x, float y,
+                        std::vector<input_event>& out);
+    static void move_gestures(const frame& scene, capture& held, float x, float y, std::vector<input_event>& out);
+    static void end_gestures(const capture& held, input_phase phase, std::vector<input_event>& out);
     std::vector<input_event> drag(const frame& scene, capture& held, float x, float y);
 };
 }

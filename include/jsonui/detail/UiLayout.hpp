@@ -1,5 +1,6 @@
 #pragma once
 #include "jsonui/animation.hpp"
+#include "jsonui/assets.hpp"
 #include "jsonui/detail/FastHash.hpp"
 #include "jsonui/detail/FontKind.hpp"
 #include "jsonui/detail/JsonUi.hpp"
@@ -30,6 +31,8 @@ struct FactoryItem {
     int index = -1;
     std::string identity{};
     double age = 0;
+    Vars properties;
+    std::string name;
 };
 
 class UiData {
@@ -57,22 +60,55 @@ class UiData {
 
 struct AnimHost {
     struct Rec {
+        struct SheetState {
+            struct TextureExtent {
+                std::string texture;
+                std::string provider;
+                std::array<int, 2> physical{};
+                std::array<float, 2> authored{};
+                bool operator==(const TextureExtent&) const = default;
+            };
+
+            std::optional<double> resetAt;
+            std::optional<double> lastUpdate;
+            std::optional<TextureExtent> extent;
+            std::optional<double> extentPresentedAt;
+            float elapsed = 0;
+            int frame = 0;
+            bool descending = false;
+        };
+
         double start = 0;
         uint64_t seen = 0;
         bool finished = false;
         std::string destroyName, transitionEvent;
-        double lastTick = 0, stepElapsed = 0, activation = 0, transitionUntil = 0;
+        double lastTick = 0, activation = 0, transitionUntil = 0;
         double stepStart = 0, stepDuration = 0;
         std::string ownerKey;
         size_t step = 0;
+        std::vector<SheetState> sheets;
         bool started = false;
+        bool needsPresentation = false;
+        std::optional<double> presentedAt;
         uint64_t playSerial = 0, resetSerial = 0, headPlaySerial = 0;
         std::string definitionSignature;
         std::unordered_map<std::string, json::Value> written;
         json::Value stepFrom, stepTo;
+
+        bool WaitingForSheetExtent() const {
+            return step < sheets.size() && sheets[step].extent && !sheets[step].extentPresentedAt;
+        }
     };
 
     double now = 0;
+
+    struct UpdateInterval {
+        double begin;
+        double end;
+    };
+
+    std::vector<UpdateInterval> pendingUpdates;
+    bool explicitUpdates = false;
     uint64_t epoch = 0;
     bool animating = false;
     std::unordered_map<std::string, Rec> recs;
@@ -80,11 +116,18 @@ struct AnimHost {
     struct BindingRec {
         json::Value value;
         std::string ownerKey;
-        uint64_t seen = 0, updated = 0;
+        uint64_t seen = 0;
         bool hasValue = false, visible = false, previousVisible = false;
+        bool readOnce = false, delivered = false;
     };
 
     std::unordered_map<std::string, BindingRec> bindingRecs;
+    std::unordered_map<std::string, std::array<float, 4>> imageSlices;
+    struct AnchoredOffset {
+        std::array<float, 2> fractions{};
+        bool relative = true;
+    };
+    std::unordered_map<std::string, AnchoredOffset> anchoredOffsets;
     using KeySet = std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>>;
     // Views of the instance keys of the controls in the evaluated tree: valid while that tree lives
     // (an EvaluationCache can retain replaced trees; see EvaluationCache::retainRetired).
@@ -166,6 +209,8 @@ struct UiServices {
     std::uint64_t contentGeneration = 0;
     float scrollOffset = 0;
     const std::unordered_map<std::string, float>* scrollOffsets = nullptr;
+    std::function<bool(const std::string&)> scrollElastic;
+    std::function<std::optional<float>(const std::string&)> touchScrollbarAlpha;
 
     std::function<const Vars*(std::string_view)> controlProperties;
 
@@ -181,6 +226,11 @@ struct UiServices {
     std::function<bool(const std::string& texture, int& width, int& height)> textureSize;
     std::function<bool(const std::string& texture, int& width, int& height)> textureBaseSize;
     std::function<std::shared_ptr<const AsepriteAnimation>(const std::string& texture)> textureAnimation;
+    std::function<std::optional<texture_asset>(std::string_view, std::string_view)> textureAsset;
+    std::function<std::shared_ptr<Node>(const DeferredFactory&, const Vars&)> specializedFactoryTemplate;
+    const std::unordered_map<std::string, std::size_t>* cyclerPages = nullptr;
+    const std::unordered_map<std::string, int>* wheelSelections = nullptr;
+    std::unordered_set<std::string>* controlDiagnostics = nullptr;
     std::function<std::string(const std::string& key)> localize;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
@@ -188,6 +238,8 @@ struct UiServices {
     // Scroll ranges from the previous layout (for jump_to_bottom_on_update) and offsets the
     // layout itself decided this pass (written back to the widget state).
     const std::unordered_map<std::string, float>* scrollRanges = nullptr;
+    const std::unordered_set<std::string>* scrollForceLatched = nullptr;
+    std::unordered_set<std::string>* scrollForceWrites = nullptr;
     std::unordered_map<std::string, float>* scrollWrites = nullptr;
     // Host data is a read-only snapshot for the duration of one evaluation.
     // Opt in when callbacks are pure; never reuse these reads between frames.
@@ -254,8 +306,15 @@ struct NodeMemo {
 
 struct LNode {
     const Node* src = nullptr;
+    std::shared_ptr<const Node> ownedSource;
     std::unique_ptr<NodeMemo> memo;
     std::string type;
+    std::size_t cyclePage = 0, cyclePages = 0;
+    int pageIndicatorSlot = -1;
+    int wheelSlice = -1;
+    std::vector<std::string> wheelStates;
+    bool IsImage() const { return type == "image" || type == "image_cycler"; }
+    bool IsLabel() const { return type == "label" || type == "label_cycler"; }
     std::string id;
     bool visible = true, enabled = true;
     bool paint = true;
@@ -269,20 +328,27 @@ struct LNode {
     json::Value bag = json::Value::MakeObject();
     // Child-bag entries are separate from private properties and shared through unchanged branches.
     std::shared_ptr<const json::Value> childBag;
+    std::shared_ptr<const Vars> descendantCreationProperties;
 
     std::vector<std::string> defaultKeys;
+    std::vector<std::string> gatedBindingTargets;
     json::Value p = json::Value::MakeObject();
+    std::optional<AnimHost::AnchoredOffset> anchoredOffset;
     float x = 0, y = 0, w = 0, h = 0;
     float ax = 0, ay = 0;
 
     float scrollTrackTop = 0, scrollTrackHeight = 0, scrollMax = 0;
     float scrollTrackX = 0, scrollTrackWidth = 0;
     float scrollOffset = 0, scrollRange = 0;
+    bool scrollGesture = false, scrollGestureMotion = false, touchScrollbar = false;
+    float scrollViewportLength = 0;
+    bool scrollContent = false;
+    bool scrollHorizontal = false;
     float sliderStart = 0, sliderEnd = 0;
     std::array<float, 4> sliderThumb{};
     bool sliderVertical = false;
-    std::optional<float> progressClip;
-    bool progressVertical = false;
+    std::optional<float> sliderProgressRatio;
+    std::optional<std::array<float, 4>> nineSliceOverride;
     int layer = 0;
     float alpha = 1.0f;
     float descendantAlpha = 1.0f;
@@ -335,8 +401,11 @@ std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const 
 // collections, variables, widget state) did not change, instead of rebuilding the whole tree.
 class EvaluationCache {
   public:
-    void Reset() noexcept {
-        tree_.reset();
+    void Reset() {
+        if (retainRetired && tree_)
+            retired_.push_back(std::move(tree_));
+        else
+            tree_.reset();
         root_ = nullptr;
     }
 

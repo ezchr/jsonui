@@ -120,12 +120,6 @@ int main(int argc, char** argv) {
         screen.fire("screen.entrance");
         for (const auto& e : fires)
             screen.fire(e);
-        screen.layout({width, height});
-        for (float t = 0; t < time; t += 1.f / 60.f) {
-            screen.update(std::min(1.f / 60.f, time - t));
-            screen.layout({width, height});
-        }
-        const auto& frame = screen.layout({width, height});
         jsonui::renderer r(ctx.resources(), ctx.fonts());
         // A healthy survival player with some armour, slightly hungry, for the HUD renderers.
         jsonui::hud_state hud;
@@ -138,6 +132,22 @@ int main(int argc, char** argv) {
         options.gui_scale = scale;
         options.hud = &hud;
         options.clear = background;
+        const auto present = [&] {
+            const auto& scene = screen.layout({width, height});
+            if (!screen.waiting_for_sprite_presentation())
+                return;
+            std::vector<jsonui::presented_sprite> presented;
+            auto presentation = options;
+            presentation.presented_sprites = &presented;
+            r.render(scene, presentation);
+            screen.notify_sprites_rendered(scene.revision, presented);
+        };
+        present();
+        for (float t = 0; t < time; t += 1.f / 60.f) {
+            screen.update(std::min(1.f / 60.f, time - t));
+            present();
+        }
+        const auto& frame = screen.layout({width, height});
         options.time = time;
         const auto img = r.render(frame, options);
         if (!jsonui::save_png(positional[1], img)) {

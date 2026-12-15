@@ -13,7 +13,8 @@ namespace {
 bool SameItems(const std::vector<FactoryItem>& a, const std::vector<FactoryItem>& b) {
     return std::ranges::equal(a, b, [](const FactoryItem& x, const FactoryItem& y) {
         return x.id == y.id && x.collection == y.collection && x.index == y.index &&
-               x.identity == y.identity && x.age == y.age && x.vars == y.vars;
+               x.identity == y.identity && x.age == y.age && x.vars == y.vars && x.properties == y.properties &&
+               x.name == y.name;
     });
 }
 
@@ -31,11 +32,13 @@ void ResetLayout(LNode& n) {
     n.scrollTrackTop = n.scrollTrackHeight = n.scrollMax = 0;
     n.scrollTrackX = n.scrollTrackWidth = 0;
     n.scrollOffset = n.scrollRange = 0;
+    n.scrollGesture = n.scrollGestureMotion = n.touchScrollbar = false;
+    n.scrollViewportLength = 0;
+    n.scrollContent = n.scrollHorizontal = false;
     n.sliderStart = n.sliderEnd = 0;
     n.sliderThumb = {};
     n.sliderVertical = false;
-    n.progressClip.reset();
-    n.progressVertical = false;
+    n.sliderProgressRatio.reset();
     n.lines.clear();
 }
 

@@ -67,9 +67,11 @@ Dim ParseDimUncached(const json::Value& v) {
                 t.kind = Term::Pct;
                 if (s.compare(i, 2, "cm") == 0) {
                     t.kind = Term::PctChildrenMax;
+                    t.value = 100;
                     i += 2;
                 } else if (s.compare(i, 2, "sm") == 0) {
                     t.kind = Term::PctSibling;
+                    t.value = 100;
                     i += 2;
                 } else if (i < s.size() && s[i] == 'c') {
                     t.kind = Term::PctChildren;

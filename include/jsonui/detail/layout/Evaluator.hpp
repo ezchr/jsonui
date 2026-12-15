@@ -22,14 +22,18 @@ class Evaluator {
                                        const Vars* factoryVars, int parentLayer, float inheritedAlpha,
                                        bool parentEnabled = true, bool parentVisible = true,
                                        const char* runtimeName = nullptr, bool artwork = false,
-                                       std::string_view generatedScope = {});
+                                       std::string_view generatedScope = {},
+                                       const LNode* propertyBagOwner = nullptr,
+                                       const Vars* creationProperties = nullptr);
 
     void Measure(LNode& n, float pw, float ph, float fillW, float fillH, float sibW, float sibH,
                  bool viewport = false);
 
     void Place(LNode& n, float ax, float ay);
 
-    void FitScrollbars(LNode& n);
+    void FitScrollbars(LNode& n, bool provisional = false);
+    void ResolvePageIndicators(LNode& n);
+    void LayoutTooltips(LNode& root, float width, float height);
 
     void FitSliders(LNode& n);
 
@@ -70,6 +74,8 @@ class Evaluator {
         // Keys view the names stored in the LNodes and Nodes of the tree being built, which outlive
         // every scope, so building the scopes allocates no strings.
         std::unordered_map<std::string_view, const LNode*, detail::fast_string_hash> names{}, direct{};
+        std::vector<const LNode*> pendingChildren;
+        std::size_t childIndex = 0;
     };
 
     struct ScopeGuard {
@@ -148,11 +154,12 @@ class Evaluator {
 
     static std::string ControlName(std::string control);
     const LNode* FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly = false) const;
+    const LNode* FindViewSource(const LNode& node, const json::Value& binding, const Vars* vars) const;
 
     void WrapFinal(LNode& n);
 
     void WrapLines(const std::string& text, float scale, FontKind font, float wrapWidth,
-                   std::vector<std::string>& out) const;
+                   std::vector<std::string>& out, bool breakLongWords) const;
 
     bool Lookup(const LNode& n, const std::string& name, const Vars* vars, json::Value& out) const;
 
@@ -160,6 +167,7 @@ class Evaluator {
 
     void ApplyBindings(LNode& n, const std::vector<Collection>& collections, const Vars* vars,
                        bool parentVisible);
+    void ApplyOffsetBinding(LNode& n, std::string_view target, const Vars* vars) const;
 
     json::Value ResolveValue(const LNode& n, const json::Value& v, const Vars* vars) const;
     static bool Dynamic(const json::Value& v);
@@ -172,12 +180,46 @@ class Evaluator {
                       const json::Value* inlineHead = nullptr);
 
     void ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars);
+    void ResolveCycler(LNode& n);
+    void ResolveWheelStates(LNode& wheel, const Vars* vars) const;
 
     const std::string& AnimKey(const LNode& n) const;
 
     float AnimatedAlpha(const std::string& reference, std::string_view path) const;
 
     void GridDimensions(const LNode& n, int& cols, int& rows) const;
+    static bool GridVertical(const LNode& grid);
+    struct FittedGrid {
+        std::vector<Collection> collections;
+        Vars variables;
+        std::string generatedScope;
+        std::vector<const LNode*> ancestors;
+        bool parentVisible;
+        std::size_t first, count;
+        int limit;
+    };
+    std::unordered_map<const LNode*, FittedGrid> fittedGrids;
+    struct PageIndicator {
+        std::vector<Collection> collections;
+        Vars variables;
+        std::string generatedScope;
+        bool parentVisible;
+    };
+    std::unordered_map<const LNode*, PageIndicator> pageIndicators;
+    struct SiblingFactoryOutput {
+        std::vector<std::unique_ptr<LNode>> children;
+        int maximum;
+        bool front;
+    };
+    std::unordered_map<const LNode*, SiblingFactoryOutput> siblingFactoryOutputs;
+    std::vector<std::shared_ptr<Node>> factoryVariants;
+    void AttachSiblingFactoryOutputs(LNode& owner);
+    void ArrangeFactoryChildren(LNode& owner, std::size_t generated, int maximum, bool front);
+    std::unique_ptr<LNode> InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
+                                               const Vars* vars, bool parentVisible,
+                                               std::string_view generatedScope, int index);
+    void ForgetSubtree(const LNode& child);
+    void FitGridChildren(LNode& grid, FittedGrid& fit, float width, float height);
 
     static bool StackVertical(const LNode& n);
 
@@ -213,7 +255,7 @@ class Evaluator {
     float LineStep(float scale, FontKind font, float padding) const;
 
     void LayoutText(const std::string& text, float scale, FontKind font, float wrapWidth, int& lines,
-                    float& width) const;
+                    float& width, bool breakLongWords) const;
 
     void ClampSize(const LNode& n, float pw, float ph, float& w, float& h, int onlyAxis = -1) const;
 

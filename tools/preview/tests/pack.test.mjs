@@ -20,6 +20,24 @@ test('case-only path resolution is unique and exact paths take priority', () => 
     assert.equal(casePath(set,index,'a/B.png'), 'a/B.png');
     assert.equal(casePath(set,index,'A/B.PNG'), null);
 });
+test('packed UI archive locates the resource root and retains native archive paths', () => {
+    assert.deepEqual(paths([
+        'outer/vanilla/__brarchive/ui.brarchive',
+        'outer/vanilla/__brarchive/ui/section.brarchive',
+        'outer/vanilla/__brarchive/textures/ui.brarchive',
+        'outer/vanilla/__brarchive/texts.brarchive',
+        'outer/vanilla/texture_backwards_compatibility_mapping.json',
+        'outer/vanilla/__brarchive/other.brarchive',
+        'outer/vanilla/__brarchive/textures/../unsafe.brarchive',
+        'outer/other/ui/screen.json',
+    ]), [
+        '__brarchive/ui.brarchive',
+        '__brarchive/ui/section.brarchive',
+        '__brarchive/textures/ui.brarchive',
+        '__brarchive/texts.brarchive',
+        'texture_backwards_compatibility_mapping.json',
+    ]);
+});
 test('physical preview resolution retains logical viewport and DPR', () => {
     assert.deepEqual(previewRaster(960,540,480,300,2), {width:960,height:540,cssWidth:480,cssHeight:270,scale:1});
     assert.deepEqual(previewRaster(960,540,960,540,1), {width:960,height:540,cssWidth:960,cssHeight:540,scale:1});

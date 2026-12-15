@@ -50,6 +50,8 @@ image renderer::render(const frame& scene, const render_options& options) {
 
 void renderer::render_into(image& target, const frame& scene, const render_options& options) {
     stats_ = {};
+    if (options.presented_sprites)
+        options.presented_sprites->clear();
     if (target.empty())
         return;
     const float gs = options.gui_scale > 0 && std::isfinite(options.gui_scale) ? options.gui_scale : 1.f;
@@ -76,8 +78,9 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
             const auto* ref = p.Find("texture");
             if (!ref || !ref->IsString() || ref->StringOrEmpty().empty() || !resources_)
                 continue;
-            const auto tex = resources_->texture(ref->StringOrEmpty());
-            const auto pixels = tex ? resources_->pixels(ref->StringOrEmpty()) : nullptr;
+            const auto provider = texture_file_system(p);
+            const auto tex = resources_->texture(ref->StringOrEmpty(), provider);
+            const auto pixels = tex ? resources_->pixels(ref->StringOrEmpty(), provider) : nullptr;
             if (!tex || !pixels) {
                 ++stats_.missing_textures;
                 continue;
@@ -89,8 +92,11 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
             tint.a *= c.alpha;
             const bool bilinear = flag(p, "bilinear");
             const bool gray = flag(p, "grayscale");
-            for (const auto& quad : sprite_geometry(c, info))
+            const auto quads = sprite_geometry(c, info, gs);
+            for (const auto& quad : quads)
                 cv.textured(quad.destination, quad.source, *pixels, clip, tint, bilinear, gray);
+            if (!quads.empty() && options.presented_sprites)
+                options.presented_sprites->push_back({draw.control_index});
             ++stats_.images;
         } else if (draw.kind == command_kind::label) {
             if (!fonts_)

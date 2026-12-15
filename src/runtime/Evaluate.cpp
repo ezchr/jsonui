@@ -1,4 +1,5 @@
 #include "jsonui/detail/LabelText.hpp"
+#include "jsonui/detail/SelectionWheel.hpp"
 #include "jsonui/detail/UiExpr.hpp"
 #include "jsonui/detail/UiLayout.hpp"
 #include "jsonui/detail/layout/BindingOrder.hpp"
@@ -16,6 +17,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <unordered_map>
 
 namespace jsonui::engine::layout {
@@ -106,13 +108,290 @@ int Evaluator::ReadCollectionSize(const std::string& name) const {
     return count;
 }
 
+void Evaluator::ResolveCycler(LNode& n) {
+    const bool text = n.type == "label_cycler";
+    if (!text && n.type != "image_cycler")
+        return;
+    Volatile();
+    n.cyclePage = n.cyclePages = 0;
+    const auto* entries = n.Get(text ? "text_labels" : "images");
+    if (!entries || !entries->IsArray())
+        return;
+    const auto valid = [text](const json::Value& entry) {
+        if (text)
+            return true;
+        const auto* path = entry.Find("texture_path");
+        return path && path->IsString() && !path->StringOrEmpty().empty();
+    };
+    n.cyclePages = static_cast<std::size_t>(std::ranges::count_if(entries->ArrayOrEmpty(), valid));
+    if (n.cyclePages == 0)
+        return;
+    if (services.cyclerPages) {
+        if (const auto page = services.cyclerPages->find(n.instanceKey); page != services.cyclerPages->end())
+            n.cyclePage = page->second % n.cyclePages;
+    }
+    auto pages = entries->ArrayOrEmpty() | std::views::filter(valid);
+    const auto& page = *std::next(pages.begin(), static_cast<std::ptrdiff_t>(n.cyclePage));
+    if (text) {
+        n.p.Set("text", json::Value(page.IsBool() ? (page.BoolOr() ? "true" : "false") : page.StringOr("")));
+    } else {
+        n.p.Set("texture", *page.Find("texture_path"));
+        const auto* system = page.Find("texture_file_system");
+        const auto provider = system ? system->StringOr("") : std::string();
+        n.p.Set("texture_file_system",
+                json::Value(provider.empty() ? std::string(default_texture_file_system) : provider));
+    }
+}
+
+void Evaluator::ResolveWheelStates(LNode& wheel, const Vars* vars) const {
+    const auto* states = wheel.Get("state_controls");
+    if (!states)
+        return;
+    if (!states->IsArray()) {
+        if (services.controlDiagnostics)
+            services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                                ": state_controls must be an array");
+        return;
+    }
+    std::vector<LNode*> queue{&wheel};
+    std::unordered_map<std::string_view, LNode*> byName;
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        auto* node = queue[i];
+        byName.try_emplace(node->id, node);
+        for (auto& child : node->kids)
+            queue.push_back(child.get());
+    }
+    for (const auto& state : states->ArrayOrEmpty()) {
+        const auto* name = state.Find("control_name");
+        if (!name)
+            continue;
+        const auto resolved = ResolveValue(wheel, *name, vars);
+        if (resolved.IsNull())
+            continue;
+        if (!resolved.IsString()) {
+            if (services.controlDiagnostics)
+                services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                           ": state_controls.control_name must be a string");
+            continue;
+        }
+        if (resolved.StringOrEmpty().empty())
+            continue;
+        const auto art = byName.find(resolved.StringOrEmpty());
+        if (art == byName.end()) {
+            if (services.controlDiagnostics)
+                services.controlDiagnostics->insert(wheel.src->ns + "." + wheel.src->path +
+                                           ": UI control name could not be resolved: '" + resolved.StringOrEmpty() +
+                                           "' (referenced by control '" + wheel.id + "')");
+            continue;
+        }
+        if (!services.hostWidgetPresentation)
+            art->second->visible = wheel.wheelSlice + 1 == static_cast<int>(wheel.wheelStates.size());
+        wheel.wheelStates.push_back(art->second->id);
+    }
+}
+
+std::unique_ptr<LNode> Evaluator::InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
+                                                      const Vars* vars, bool parentVisible,
+                                                      std::string_view generatedScope, int index) {
+    const auto collection = grid.Str("collection_name");
+    auto inner = collections;
+    if (!collection.empty())
+        inner.push_back(Row(collection, index));
+    const auto scope = collection.empty()
+                           ? GeneratedKey(generatedScope, "grid", grid.id, std::to_string(index))
+                           : std::string(generatedScope);
+    return Instantiate(*grid.src->gridTemplate, inner, vars, grid.layer, grid.descendantAlpha, grid.enabled,
+                       parentVisible && grid.visible, nullptr, false, scope);
+}
+
+void Evaluator::ResolvePageIndicators(LNode& n) {
+    if (pageIndicators.empty())
+        return;
+
+    NameScope scope{activeScope, &n};
+    ScopeGuard guard{activeScope, scope};
+
+    struct RestoreRecording {
+        LNode*& current;
+        LNode* saved;
+        ~RestoreRecording() { current = saved; }
+    } restore{recording, std::exchange(recording, &n)};
+    if (auto pending = pageIndicators.extract(&n); !pending.empty()) {
+        const auto target = n.Str("cycler_manager_size_control_target");
+        const auto findCycler = [&](const auto& self, const LNode& candidate,
+                                    const LNode* skip) -> const LNode* {
+            if (&candidate == skip)
+                return nullptr;
+            if ((candidate.type == "label_cycler" || candidate.type == "image_cycler") &&
+                candidate.id == target)
+                return &candidate;
+            for (const auto& child : candidate.kids)
+                if (const auto* found = self(self, *child, skip))
+                    return found;
+            return nullptr;
+        };
+        const LNode* cycler = nullptr;
+        const LNode* visited = nullptr;
+        for (auto* search = &scope; search && !cycler && !target.empty(); search = search->parent) {
+            cycler = findCycler(findCycler, *search->owner, visited);
+            visited = search->owner;
+        }
+        if (cycler) {
+            n.cyclePage = cycler->cyclePage;
+            n.cyclePages = std::min<std::size_t>(cycler->cyclePages, 16384);
+            const auto current = n.Str("grid_item_when_current");
+            const auto other = n.Str("grid_item_when_not_current");
+            const auto presentPage = [&](const auto& self, LNode& part, bool selected, int& matches) -> void {
+                if ((!current.empty() && part.id == current) || (!other.empty() && part.id == other)) {
+                    part.visible = part.id == current ? selected : !selected;
+                    ++matches;
+                    return;
+                }
+                for (auto& child : part.kids) {
+                    if (matches == 2)
+                        break;
+                    self(self, *child, selected, matches);
+                }
+            };
+            const auto& build = pending.mapped();
+            for (std::size_t i = 0; i < n.cyclePages; ++i) {
+                auto cell = InstantiateGridItem(n, build.collections, &build.variables, build.parentVisible,
+                                                build.generatedScope, static_cast<int>(i));
+                if (!cell)
+                    continue;
+                cell->pageIndicatorSlot = static_cast<int>(i);
+                int matches = 0;
+                presentPage(presentPage, *cell, i == n.cyclePage, matches);
+                n.kids.push_back(std::move(cell));
+            }
+        }
+    }
+
+    for (auto& child : n.kids)
+        ResolvePageIndicators(*child);
+}
+
+void Evaluator::ForgetSubtree(const LNode& child) {
+    for (const auto& descendant : child.kids)
+        ForgetSubtree(*descendant);
+    if (auto output = siblingFactoryOutputs.extract(&child); !output.empty())
+        for (const auto& descendant : output.mapped().children)
+            ForgetSubtree(*descendant);
+    fittedGrids.erase(&child);
+    pageIndicators.erase(&child);
+    for (auto* scope = activeScope; scope; scope = scope->parent) {
+        std::erase_if(scope->names, [&](const auto& entry) { return entry.second == &child; });
+        std::erase_if(scope->direct, [&](const auto& entry) { return entry.second == &child; });
+    }
+    if (auto* anim = services.anim) {
+        anim->liveInstances.erase(detail::hashed_view(child.instanceKey));
+        anim->evaluatedAnimationOwners.erase(detail::hashed_view(child.instanceKey));
+    }
+}
+
+void Evaluator::AttachSiblingFactoryOutputs(LNode& owner) {
+    if (siblingFactoryOutputs.empty())
+        return;
+    std::vector<const LNode*> factories;
+    for (const auto& child : owner.kids)
+        if (siblingFactoryOutputs.contains(child.get()))
+            factories.push_back(child.get());
+    for (std::size_t next = 0; next < factories.size(); ++next) {
+        auto entry = siblingFactoryOutputs.extract(factories[next]);
+        if (entry.empty())
+            continue;
+        auto& output = entry.mapped();
+        for (auto& child : output.children) {
+            if (siblingFactoryOutputs.contains(child.get()))
+                factories.push_back(child.get());
+            owner.kids.push_back(std::move(child));
+        }
+        ArrangeFactoryChildren(owner, output.children.size(), output.maximum, output.front);
+    }
+}
+
+void Evaluator::ArrangeFactoryChildren(LNode& owner, std::size_t generated, int maximum, bool front) {
+    auto& kids = owner.kids;
+    const auto authored = kids.size() - generated;
+    if (front)
+        std::rotate(kids.begin(), kids.begin() + static_cast<std::ptrdiff_t>(authored), kids.end());
+    std::size_t overflow = 0;
+    if (maximum > 0 && kids.size() > static_cast<std::size_t>(maximum)) {
+        overflow = kids.size() - static_cast<std::size_t>(maximum);
+        const auto first = front ? kids.end() - static_cast<std::ptrdiff_t>(overflow) : kids.begin();
+        const auto last = first + static_cast<std::ptrdiff_t>(overflow);
+        for (auto child = first; child != last; ++child)
+            ForgetSubtree(**child);
+        kids.erase(first, last);
+    }
+    if (const auto fit = fittedGrids.find(&owner); fit != fittedGrids.end()) {
+        fit->second.first = front ? kids.size() : authored - std::min(authored, overflow);
+        if (maximum > 0)
+            fit->second.limit = std::min(fit->second.limit, maximum - static_cast<int>(kids.size()));
+    }
+}
+
+void Evaluator::FitGridChildren(LNode& grid, FittedGrid& fit, float width, float height) {
+    if (fit.limit == 0)
+        return;
+    // Instantiate generated children inside the same ancestor scopes as authored children.
+    std::vector<NameScope> ancestors;
+    ancestors.reserve(fit.ancestors.size());
+    NameScope* parent = nullptr;
+    for (const auto* owner : std::views::reverse(fit.ancestors))
+        parent = &ancestors.emplace_back(NameScope{parent, owner});
+    NameScope scope{parent, &grid};
+    ScopeGuard guard{activeScope, scope};
+    struct RestoreRecording {
+        LNode*& current;
+        LNode* saved;
+        ~RestoreRecording() { current = saved; }
+    } restore{recording, std::exchange(recording, &grid)};
+    const auto append = [&] {
+        auto item = InstantiateGridItem(grid, fit.collections, &fit.variables, fit.parentVisible,
+                                        fit.generatedScope, static_cast<int>(fit.count));
+        if (!item)
+            return false;
+        ResolvePageIndicators(*item);
+        if (!services.hostWidgetPresentation)
+            ApplyWidgetVisuals(*item);
+        grid.kids.insert(grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + fit.count), std::move(item));
+        ++fit.count;
+        return true;
+    };
+    if (fit.count == 0 && !append())
+        return;
+    auto& first = *grid.kids[fit.first];
+    Measure(first, width, height, kUnknown, kUnknown, kUnknown, kUnknown);
+    const bool vertical = GridVertical(grid);
+    const float extent = vertical ? height : width;
+    const float step = vertical ? first.h : first.w;
+    const auto desired = static_cast<std::size_t>(
+        std::isfinite(extent) && step > 0
+            ? std::clamp(std::floor(extent / step), 1.f, static_cast<float>(fit.limit))
+            : 1.f);
+    if (fit.count > desired) {
+        const auto start = grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + desired);
+        const auto end = grid.kids.begin() + static_cast<std::ptrdiff_t>(fit.first + fit.count);
+        for (auto it = start; it != end; ++it)
+            ForgetSubtree(**it);
+        grid.kids.erase(start, end);
+        fit.count = desired;
+    }
+    while (fit.count < desired && append()) {
+    }
+}
+
 std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                               const std::vector<Collection>& outerCollections,
                                               const Vars* factoryVars, int parentLayer, float inheritedAlpha,
                                               bool parentEnabled, bool parentVisible, const char* runtimeName,
-                                              bool artwork, std::string_view generatedScope) {
+                                              bool artwork, std::string_view generatedScope,
+                                              const LNode* propertyBagOwner, const Vars* creationProperties) {
     LNode* const parentRecord = recording;
-    const auto inheritedBag = parentRecord ? parentRecord->childBag : nullptr;
+    const auto* bagOwner = propertyBagOwner ? propertyBagOwner : parentRecord;
+    const auto inheritedBag = bagOwner ? bagOwner->childBag : nullptr;
+    const auto inheritedCreation = bagOwner ? bagOwner->descendantCreationProperties : nullptr;
     if (instantiated >= 100000) {
         Volatile();
         return nullptr;
@@ -138,7 +417,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         memo.hasRuntimeName = runtimeName != nullptr;
         if (runtimeName)
             memo.runtimeName = runtimeName;
-        if (widgetDepth > 0)
+        if (widgetDepth > 0 || inheritedCreation || creationProperties)
             memo.reusable = false;
     }
 
@@ -256,7 +535,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         ++artworkDepth;
         artworkAnimationActive &= services.anim->activeWidgetArtwork.contains(n->instanceKey);
     }
-    if (memoize) {
+    if (memoize && !inheritedCreation && !creationProperties) {
         n->memo->age = n->initialAnimationAge;
         if (auto reused =
                 TryReuse(n->instanceKey, node, factoryVars, parentLayer, inheritedAlpha, parentEnabled,
@@ -275,6 +554,16 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             if (!local || local->IsNull())
                 n->bag.Set(key, value);
         }
+    }
+    if (inheritedCreation)
+        for (const auto& [key, value] : *inheritedCreation)
+            n->bag.Set(key, value);
+    n->descendantCreationProperties = inheritedCreation;
+    if (creationProperties && !creationProperties->empty()) {
+        auto properties = inheritedCreation ? std::make_shared<Vars>(*inheritedCreation) : std::make_shared<Vars>();
+        for (const auto& [key, value] : *creationProperties)
+            properties->insert_or_assign(key, value);
+        n->descendantCreationProperties = std::move(properties);
     }
     if (services.controlProperties) {
         const auto* state = services.controlProperties(n->instanceKey);
@@ -329,17 +618,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     for (const json::Value& b : node.bindings) {
         if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
             continue;
-        const json::Value* sc = b.Find("source_control_name");
-        if (!sc || !sc->IsString() || sc->StringOrEmpty().empty() ||
-            ControlName(sc->StringOrEmpty()) == n->id)
-            continue; // reads only this control's own (recorded) inputs
-        const bool sibling = b.Find("resolve_sibling_scope") && Truthy(*b.Find("resolve_sibling_scope"));
-        if (sibling)
-            SiblingView(); // resolved within the parent's subtree
-        else
-            Volatile(); // the value comes from another control
-        if (!FindControl(ControlName(sc->StringOrEmpty()), sibling,
-                         b.Find("resolve_ancestor_scope") && Truthy(*b.Find("resolve_ancestor_scope"))))
+        if (!FindViewSource(*n, b, vars))
             deferredView = true;
     }
     const auto applyOverrides = [&] {
@@ -405,6 +684,9 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             visible = true;
     }
     n->visible = visible;
+    ResolveCycler(*n);
+    if (n->type == "selection_wheel" && !n->bag.Find("#hover_slice"))
+        n->bag.Set("#hover_slice", json::Value(-1));
     if (services.anim) {
         const detail::hashed_view key(n->instanceKey);
         if (n->memo)
@@ -465,7 +747,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->memo->ownLayer = n->layer - parentLayer;
     }
 
-    if (n->type == "label") {
+    if (n->IsLabel()) {
         n->text = ResolveText(*n, vars);
     } else if (n->type == "edit_box") {
         if (const auto* field = n->bag.Find("#property_field"); field && field->IsString())
@@ -476,10 +758,15 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->childBag = inheritedBag;
     if (const auto* declared = n->Get("property_bag_for_children"); declared && declared->IsObject() &&
         !declared->ObjectOrEmpty().empty()) {
-        auto childBag = *declared;
+        auto childBag = vars ? Substitute(*declared, FlattenVars(vars)) : *declared;
         for (auto& [key, value] : childBag.As<json::Value::Object>()) {
             (void)key;
-            value = ResolveValue(*n, value, vars);
+            if (value.IsString() && !value.IsLiteralString() && IsExpression(value.StringOrEmpty()) &&
+                !UsesBindings(value.StringOrEmpty())) {
+                json::Value evaluated;
+                if (EvalExpression(value.StringOrEmpty(), {}, evaluated))
+                    value = std::move(evaluated);
+            }
         }
         if (inheritedBag) {
             for (const auto& [key, value] : inheritedBag->ObjectOrEmpty()) {
@@ -547,13 +834,19 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             entry->second = ChildBindingOrder(node);
         return entry->second;
     }();
+    if (!order.empty())
+        scope.pendingChildren.resize(childCount);
     if (order.empty()) {
         for (std::size_t i = 0; i < childCount; ++i)
             addKid(buildGridChild(*node.children[i], i));
     } else {
         std::vector<std::unique_ptr<LNode>> built(childCount);
-        for (const auto index : order)
+        for (const auto index : order) {
+            scope.childIndex = index;
             built[index] = buildGridChild(*node.children[index], index);
+            scope.pendingChildren[index] = built[index].get();
+        }
+        scope.pendingChildren.clear();
         for (auto& child : built)
             addKid(std::move(child));
     }
@@ -564,7 +857,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         ResolveProps(*n, vars, true);
         n->enabled = parentEnabled && n->Bool("enabled", true);
 
-        if (n->type == "label")
+        if (n->IsLabel())
             n->text = ResolveText(*n, vars);
         bool nowVisible = true;
         if (const json::Value* v = n->p.Find("visible"))
@@ -579,60 +872,124 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->visible = nowVisible;
     }
 
-    if (node.gridTemplate) {
-        int cols = 1, rows = 1;
+    if (node.gridTemplate && n->type == "grid_page_indicator") {
+        Volatile();
+        pageIndicators.emplace(n.get(), PageIndicator{collections, FlattenVars(vars), std::string(generatedScope),
+                                                       parentVisible});
+    } else if (node.gridTemplate) {
+        int cols = 0, rows = 0;
         GridDimensions(*n, cols, rows);
-        const std::string collection = n->Str("collection_name");
-        int count = std::max(0, cols * rows);
-        if (!collection.empty())
-            count = std::min(count, CollectionSize(collection));
-
-        if (const std::string rescale = n->Str("grid_rescaling_type");
-            rescale == "horizontal" || rescale == "vertical") {
-            int maxItems = -1;
-            if (const json::Value* m = n->bag.Find("#maximum_grid_items"); m && m->IsNumber())
-                maxItems = static_cast<int>(std::clamp(m->NumberOr(0), -1.0, 16384.0));
-            else if (const json::Value* m = n->p.Find("maximum_grid_items"); m && m->IsNumber())
-                maxItems = static_cast<int>(std::clamp(m->NumberOr(0), -1.0, 16384.0));
+        const auto collection = n->Str("collection_name");
+        const auto rescale = n->Str("grid_rescaling_type");
+        const auto direction = n->Str("grid_fill_direction");
+        const bool rescaling = rescale == "horizontal" || rescale == "vertical";
+        const bool fitted = !rescaling && (direction == "horizontal" || direction == "vertical") &&
+                            !node.props.Find("grid_dimension_binding");
+        const int available = collection.empty() ? 16384 : std::clamp(CollectionSize(collection), 0, 16384);
+        int count = std::min(cols * rows, available);
+        if (rescaling) {
+            const auto* limit = n->bag.Find("#maximum_grid_items");
+            if (!limit || !limit->GetIf<std::int64_t>())
+                limit = n->Get("maximum_grid_items");
+            const auto* integer = limit ? limit->GetIf<std::int64_t>() : nullptr;
+            const auto maxItems = integer ? std::clamp(*integer, std::int64_t{-1}, std::int64_t{16384}) : -1;
             if (collection.empty())
-                count = std::max(0, maxItems);
+                count = static_cast<int>(std::max<std::int64_t>(0, maxItems));
             else
-                count = maxItems >= 0 ? std::min(maxItems, CollectionSize(collection))
-                                      : CollectionSize(collection);
+                count = maxItems < 0 ? available : std::min(static_cast<int>(maxItems), available);
         }
-        count = std::clamp(count, 0, 16384);
-        n->kids.reserve(n->kids.size() + static_cast<size_t>(count));
-        for (int i = 0; i < count; i++) {
-            std::vector<Collection> inner = collections;
-            if (!collection.empty())
-                inner.push_back(Row(collection, i));
-            const auto scope = collection.empty()
-                                   ? GeneratedKey(generatedScope, "grid", n->id, std::to_string(i))
-                                   : std::string(generatedScope);
-            addKid(Instantiate(*node.gridTemplate, inner, vars, n->layer, n->descendantAlpha, n->enabled,
-                               parentVisible && n->visible, nullptr, false, scope));
+        if (fitted) {
+            Volatile();
+            FittedGrid fit{collections, FlattenVars(vars), std::string(generatedScope), {},
+                           parentVisible, n->kids.size(), 0, available};
+            for (const auto* outer = scope.parent; outer; outer = outer->parent)
+                if (outer->owner)
+                    fit.ancestors.push_back(outer->owner);
+            fittedGrids.emplace(n.get(), std::move(fit));
+        } else {
+            n->kids.reserve(n->kids.size() + static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i)
+                addKid(InstantiateGridItem(*n, collections, vars, parentVisible, generatedScope, i));
         }
     }
     if (!node.factoryControls.empty()) {
         std::string name = node.name;
-        int limit = 16384;
-        const json::Value* f = n->p.Find("factory");
-        if (f && f->IsObject()) {
-            if (const json::Value* fn = f->Find("name"); fn && fn->IsString())
+        const auto* factory = FactoryConfig(n->p, n->type);
+        const auto& config = factory ? *factory : n->p;
+        const bool insertInParent = factory == &n->p && scope.parent && scope.parent->owner;
+        if (insertInParent)
+            Volatile();
+        const auto& destination = insertInParent ? *scope.parent->owner : *n;
+        const bool rowsVisible = parentVisible && (insertInParent || n->visible);
+        if (factory && factory != &n->p)
+            if (const auto* fn = factory->Find("name"); fn && fn->IsString())
                 name = fn->StringOrEmpty();
-            if (const auto* max = f->Find("max_children_size"); max && max->IsNumber())
-                limit = static_cast<int>(std::clamp(max->NumberOr(), 0.0, 16384.0));
-        }
-        if (const auto* max = n->p.Find("max_children_size"); max && max->IsNumber())
-            limit = std::min(limit, static_cast<int>(std::clamp(max->NumberOr(), 0.0, 16384.0)));
-        const auto compile = [&](const FactoryControl& entry) -> std::shared_ptr<Node> {
-            if (entry.second)
-                return entry.second;
-            if (entry.deferred && services.factoryTemplate)
-                return services.factoryTemplate(*entry.deferred);
-            return {};
-        };
+        const auto* max = config.Find("max_children_size");
+        const auto* integer = max ? max->GetIf<std::int64_t>() : nullptr;
+        const int maximum = integer && *integer > 0 ? static_cast<int>(std::min<std::int64_t>(*integer, 16384)) : 0;
+        const int limit = maximum > 0 ? std::min(maximum, 16384) : 16384;
+        const auto* insertion = config.Find("insert_location");
+        const bool front = insertion && insertion->IsString() && insertion->StringOrEmpty() == "front";
+        const auto* templateName = config.Find("control_name");
+        const bool cloneByName = templateName && templateName->IsString() && !templateName->StringOrEmpty().empty();
+        const auto* copiedNames = config.Find("factory_variables");
         int generated = 0;
+        SiblingFactoryOutput siblingOutput{{}, maximum, front};
+        const auto addFactoryChild = [&](const FactoryControl& entry, const std::vector<Collection>& inner,
+                                         const FactoryItem* request, const std::string& path,
+                                         const char* runtimeName = nullptr) {
+            const auto* supplied = request ? &request->vars : nullptr;
+            std::optional<Vars> specialization;
+            const Vars* itemVars = vars;
+            if (node.factoryVariables) {
+                const auto variant = [&]() -> Vars& {
+                    if (!specialization)
+                        specialization.emplace(*node.factoryVariables);
+                    return *specialization;
+                };
+                if (supplied) {
+                    for (const auto& [key, value] : *supplied)
+                        if (key.starts_with('$') && !node.factoryVariables->contains(key))
+                            variant().emplace(key, value);
+                }
+                if (copiedNames && copiedNames->IsArray())
+                    for (const auto& name : copiedNames->ArrayOrEmpty())
+                        if (name.IsString() && instanceVars && instanceVars->contains(name.StringOrEmpty()))
+                            variant().insert_or_assign(name.StringOrEmpty(), instanceVars->at(name.StringOrEmpty()));
+                itemVars = specialization ? &*specialization : node.factoryVariables.get();
+            } else if (supplied && !cloneByName) {
+                specialization.emplace(FlattenVars(vars));
+                for (const auto& [key, value] : *supplied)
+                    specialization->insert_or_assign(key, value);
+                itemVars = &*specialization;
+            }
+            auto tmpl = entry.second;
+            if (entry.deferred && specialization && services.specializedFactoryTemplate) {
+                Volatile();
+                tmpl = services.specializedFactoryTemplate(*entry.deferred, *specialization);
+                if (tmpl)
+                    factoryVariants.push_back(tmpl);
+            } else if (!tmpl && entry.deferred && services.factoryTemplate) {
+                tmpl = services.factoryTemplate(*entry.deferred);
+            }
+            if (!tmpl)
+                return false;
+            ScopeGuard factoryScope{activeScope, insertInParent ? *scope.parent : scope};
+            auto kid = Instantiate(*tmpl, inner, itemVars, destination.layer, destination.descendantAlpha,
+                                   destination.enabled, rowsVisible, runtimeName, false, path,
+                                   insertInParent ? (cloneByName ? n.get() : &destination) : nullptr,
+                                   request ? &request->properties : nullptr);
+            if (!kid)
+                return true;
+            kid->ownedSource = std::move(tmpl);
+            kid->fromFactory = true;
+            ++generated;
+            if (insertInParent)
+                siblingOutput.children.push_back(std::move(kid));
+            else
+                addKid(std::move(kid));
+            return true;
+        };
         // A visibility-gated factory is deliberately unpopulated until its
         // collection-length binding has fired. Falling back to host-supplied
         // items here instantiates every inactive route in large server forms.
@@ -648,10 +1005,9 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             });
         bool expanded = waitingForVisibility;
         if (const json::Value* count = n->bag.Find("#collection_length");
-            count && count->IsNumber() && node.factoryControls.size() == 1) {
+            count && count->IsNumber() && !std::isnan(count->NumberOr()) && node.factoryControls.size() == 1) {
             const std::string c = n->Str("collection_name");
-            const int total =
-                static_cast<int>(std::clamp(count->NumberOr(), 0.0, static_cast<double>(limit)));
+            const int total = static_cast<int>(std::clamp(count->NumberOr(), 0.0, static_cast<double>(limit)));
             expanded = true;
             for (int i = 0; i < total; i++) {
                 std::vector<Collection> inner = collections;
@@ -659,19 +1015,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                     inner.back() = Row(c, i);
                 else if (!c.empty())
                     inner.push_back(Row(c, i));
-                auto tmpl = compile(node.factoryControls.front());
-                if (!tmpl)
-                    break;
                 const auto scope = c.empty()
                                        ? GeneratedKey(generatedScope, "factory", name, std::to_string(i))
                                        : std::string(generatedScope);
-                auto kid = Instantiate(*tmpl, inner, vars, n->layer, n->descendantAlpha, n->enabled,
-                                       parentVisible && n->visible, nullptr, false, scope);
-                if (kid) {
-                    kid->fromFactory = true;
-                    ++generated;
-                }
-                addKid(std::move(kid));
+                if (!addFactoryChild(node.factoryControls.front(), inner, nullptr, scope))
+                    break;
             }
         }
         if (const json::Value* ids = n->bag.Find("#collection_length"); ids && ids->IsArray()) {
@@ -682,26 +1030,16 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                     break;
                 if (id.IsString())
                     for (const auto& entry : node.factoryControls)
-                        if (entry.first == id.StringOrEmpty()) {
+                        if (cloneByName || entry.first == id.StringOrEmpty()) {
                             std::vector<Collection> inner = collections;
                             if (const std::string c = n->Str("collection_name"); !c.empty())
                                 inner.push_back(Row(c, index));
-                            auto tmpl = compile(entry);
-                            if (!tmpl)
-                                break;
                             const auto identity = inner.empty() || inner.back().identity.empty()
                                                       ? std::to_string(index)
                                                       : "id:" + inner.back().identity;
-                            const auto scope = GeneratedKey(generatedScope, "selector", name,
-                                                            id.StringOrEmpty() + ":" + identity);
-                            auto kid =
-                                Instantiate(*tmpl, inner, vars, n->layer, n->descendantAlpha, n->enabled,
-                                            parentVisible && n->visible, nullptr, false, scope);
-                            if (kid) {
-                                kid->fromFactory = true;
-                                ++generated;
-                            }
-                            addKid(std::move(kid));
+                            const auto scope =
+                                GeneratedKey(generatedScope, "selector", name, id.StringOrEmpty() + ":" + identity);
+                            addFactoryChild(entry, inner, nullptr, scope);
                             break;
                         }
                 index++;
@@ -715,7 +1053,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                 if (generated >= limit)
                     break;
                 for (const auto& entry : node.factoryControls)
-                    if (entry.first == item.id) {
+                    if (cloneByName || entry.first == item.id) {
                         std::vector<Collection> inner = collections;
                         std::string rowIdentity = item.identity;
                         if (!item.collection.empty()) {
@@ -734,25 +1072,33 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                         auto scope = GeneratedKey(generatedScope, "factory", name, item.id);
                         const auto duplicate = occurrences[scope + "|" + EscapeKey(logical)]++;
                         scope = GeneratedKey(scope, "instance", logical, std::to_string(duplicate));
-                        std::optional<VarLayer> itemLayer;
-                        if (!item.vars.empty())
-                            itemLayer.emplace(*this, item.vars, vars);
-                        auto tmpl = compile(entry);
-                        if (!tmpl)
-                            break;
-                        auto kid = Instantiate(*tmpl, inner, itemLayer ? &item.vars : vars, n->layer,
-                                               n->descendantAlpha, n->enabled, parentVisible && n->visible,
-                                               name == "chat_item_factory" ? "chat_grid_item" : nullptr,
-                                               false, scope);
-                        if (kid) {
-                            kid->fromFactory = true;
-                            ++generated;
-                        }
-                        addKid(std::move(kid));
+                        const char* runtimeName = name == "chat_item_factory" ? "chat_grid_item" : nullptr;
+                        if (!item.name.empty())
+                            runtimeName = item.name.c_str();
+                        addFactoryChild(entry, inner, &item, scope, runtimeName);
                         break;
                     }
             }
         }
+        if (generated != 0) {
+            if (insertInParent)
+                siblingFactoryOutputs.emplace(n.get(), std::move(siblingOutput));
+            else
+                ArrangeFactoryChildren(*n, static_cast<std::size_t>(generated), maximum, front);
+        }
+    }
+    AttachSiblingFactoryOutputs(*n);
+    if (n->type == "selection_wheel") {
+        Volatile();
+        const auto count = jsonui::detail::wheel_slice_count(n->p);
+        n->wheelSlice = jsonui::detail::wheel_initial_slice(n->p, count);
+        if (services.wheelSelections)
+            if (const auto found = services.wheelSelections->find(n->instanceKey);
+                found != services.wheelSelections->end())
+                n->wheelSlice = found->second;
+        if (!n->enabled || n->wheelSlice < 0 || n->wheelSlice >= count)
+            n->wheelSlice = -1;
+        ResolveWheelStates(*n, vars);
     }
     return finish();
 }
@@ -797,6 +1143,8 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     if (previous)
         evaluator.PrepareReuse(*previous);
     auto tree = evaluator.Instantiate(root, {}, nullptr, 0, 1.0f);
+    if (tree)
+        evaluator.ResolvePageIndicators(*tree);
     if (reused)
         *reused = evaluator.reused;
     if (AnimHost* host = services.anim)
@@ -851,6 +1199,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     }
     evaluator.Measure(*tree, guiW, guiH, layout::kUnknown, layout::kUnknown, layout::kUnknown,
                       layout::kUnknown, true);
+    evaluator.LayoutTooltips(*tree, guiW, guiH);
     tree->w = guiW;
     tree->h = guiH;
     evaluator.Place(*tree, 0, 0);
@@ -875,7 +1224,7 @@ const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices
                        cache.anim_ != services.anim || (services.anim && services.anim->rootKey != rootKey) ||
                        cache.rootKey_ != rootKey || cache.guiScale_ != services.guiScale;
     if (fresh)
-        cache.tree_.reset();
+        cache.Reset();
     cache.root_ = &root;
     cache.generation_ = services.contentGeneration;
     cache.guiScale_ = services.guiScale;

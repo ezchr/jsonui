@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <jsonui/args.hpp>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +38,9 @@ struct control {
     std::size_t parent_index = no_control;
     float scroll_offset = 0;
     float scroll_range = 0;
+    bool scroll_content = false;
+    bool scroll_horizontal = false;
+    float scroll_viewport_length = 0;
 
     float slider_start = 0, slider_end = 0;
     rect slider_thumb;
@@ -43,6 +48,13 @@ struct control {
     rect scroll_track;
     float scroll_max = 0;
     std::vector<value> binding_specs;
+    std::size_t cycle_page = 0, cycle_pages = 0;
+    int wheel_slice = -1;
+    std::vector<std::string> wheel_states;
+    std::optional<float> slider_progress_ratio;
+    std::optional<std::array<float, 4>> nine_slice_override;
+    bool scroll_gesture = false, scroll_gesture_motion = false, touch_scrollbar = false;
+    std::string text_binding;
 };
 
 enum class command_kind { image, label, custom };
@@ -52,10 +64,19 @@ struct draw_command {
     std::size_t control_index;
 };
 
+enum class presented_texture { ready, missing_placeholder };
+
+struct presented_sprite {
+    std::size_t control_index;
+    presented_texture texture = presented_texture::ready;
+};
+
 struct frame {
     extent viewport;
     std::vector<control> controls;
     std::vector<draw_command> draws;
+    std::size_t revision = 0;
+    input_mode mode = input_mode::keyboard_mouse;
     const control* hit_test(float x, float y) const noexcept;
 };
 }

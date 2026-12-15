@@ -27,7 +27,9 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.measureInputs = inputs;
     n.dependsW = n.dependsH = false;
     const bool isStack = n.type == "stack_panel";
-    const bool isGrid = n.type == "grid";
+    const bool isGrid = n.type == "grid" || n.type == "grid_page_indicator";
+    const auto fit = fittedGrids.find(&n);
+    const bool fitted = fit != fittedGrids.end();
 
     Dim wd, hd;
     SizeSpecs(n, wd, hd);
@@ -55,8 +57,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = pw;
-        ch.defaultValue = ph;
+        cw.defaultValue = fitted ? kUnknown : pw;
+        ch.defaultValue = fitted ? kUnknown : ph;
         for (int pass = 0; pass < 2; ++pass) {
             cw.parentX = w;
             cw.parentY = h;
@@ -84,6 +86,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     n.needSibW = needsSiblingW;
     n.needSibH = needsSiblingH;
 
+    if (fitted)
+        FitGridChildren(n, fit->second, w, h);
     std::vector<LNode*> live;
     for (auto& k : n.kids)
         if (k->visible)
@@ -132,8 +136,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = pw;
-        ch.defaultValue = ph;
+        cw.defaultValue = fitted ? sumW : pw;
+        ch.defaultValue = fitted ? sumH : ph;
         cw.childrenMax = maxW;
         ch.childrenMax = maxH;
 
@@ -203,7 +207,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
             }
         }
     }
-    if (n.type == "label" && UsesKind(hd, Term::Default) && w > 0 && w != n.textMeasureWrap &&
+    if (n.IsLabel() && UsesKind(hd, Term::Default) && w > 0 && w != n.textMeasureWrap &&
         (w + 0.001f < n.textWidth || (n.textMeasureWrap > 0 && w > n.textMeasureWrap && n.textLines > 1))) {
         float measuredWidth = 0, measuredHeight = 0;
         MeasureLabel(n, w, measuredWidth, measuredHeight);
@@ -239,7 +243,7 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
 void Evaluator::Place(LNode& n, float ax, float ay) {
     n.ax = ax;
     n.ay = ay;
-    if (n.type == "label")
+    if (n.IsLabel())
         WrapFinal(n);
     std::vector<LNode*> live;
     for (auto& k : n.kids)
@@ -297,7 +301,7 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
             }
             Place(*k, ax + k->x, ay + k->y);
         }
-    } else if (n.type == "grid") {
+    } else if (n.type == "grid" || n.type == "grid_page_indicator") {
         PlaceGrid(n, live, ax, ay);
     } else {
         for (LNode* k : live) {
@@ -312,7 +316,140 @@ void Evaluator::Place(LNode& n, float ax, float ay) {
     }
 }
 
-void Evaluator::FitScrollbars(LNode& node) {
+void Evaluator::LayoutTooltips(LNode& root, float width, float height) {
+    const auto hasTrigger = [](const auto& self, const LNode& node) -> bool {
+        return node.type == "tooltip_trigger" || std::ranges::any_of(node.kids, [&](const auto& child) {
+            return self(self, *child);
+        });
+    };
+    if (!hasTrigger(hasTrigger, root))
+        return;
+    struct Trigger {
+        LNode* node;
+        bool active;
+    };
+
+    std::vector<Trigger> triggers;
+    std::unordered_map<LNode*, LNode*> parents;
+    const auto visit = [](const auto& self, LNode& node, LNode* parent, bool visible,
+                          const auto& callback) -> void {
+        visible = visible && node.visible && node.paint;
+        callback(node, parent, visible);
+        for (auto& child : node.kids)
+            self(self, *child, &node, visible, callback);
+    };
+    visit(visit, root, nullptr, true, [&](LNode& node, LNode* parent, bool visible) {
+        parents.emplace(&node, parent);
+        if (node.type == "tooltip_trigger") {
+            const auto state = [&](const char* name) {
+                const auto* value = node.bag.Find(name);
+                return value && Truthy(*value);
+            };
+            triggers.push_back({&node, visible && node.enabled && (state("#hovered") || state("#focused"))});
+        }
+    });
+
+    if (triggers.empty())
+        return;
+
+    const auto find = [&](LNode& trigger, const char* property) -> LNode* {
+        const auto name = trigger.Str(property);
+        if (name.empty())
+            return nullptr;
+        const auto search = [&](const auto& self, LNode& node, const LNode* skip) -> LNode* {
+            if (&node == skip)
+                return nullptr;
+            if (node.id == name)
+                return &node;
+            for (auto& child : node.kids)
+                if (auto* found = self(self, *child, skip))
+                    return found;
+            return nullptr;
+        };
+        LNode* visited = nullptr;
+        for (auto* scope = &trigger; scope; scope = parents.at(scope)) {
+            if (auto* found = search(search, *scope, visited))
+                return found;
+            visited = scope;
+        }
+        return nullptr;
+    };
+    const auto measure = [&] {
+        Measure(root, width, height, kUnknown, kUnknown, kUnknown, kUnknown, true);
+    };
+    const auto setVisible = [&](LNode& node, bool visible) {
+        if (node.visible == visible)
+            return;
+        node.visible = visible;
+        for (auto* ancestor = parents.at(&node); ancestor; ancestor = parents.at(ancestor))
+            ancestor->measured = false;
+    };
+
+    struct Popup {
+        std::string top, bottom, area;
+    };
+
+    std::vector<Popup> active;
+    std::unordered_set<std::string> popups;
+    std::unordered_set<std::string> visible;
+    for (const auto& trigger : triggers) {
+        auto* top = find(*trigger.node, "tooltip_top_content_control");
+        auto* bottom = find(*trigger.node, "tooltip_bottom_content_control");
+        if (top)
+            popups.insert(top->instanceKey);
+        if (bottom)
+            popups.insert(bottom->instanceKey);
+        if (trigger.active && top)
+            if (auto* area = find(*trigger.node, "tooltip_area")) {
+                active.push_back(
+                    {top->instanceKey, bottom ? bottom->instanceKey : std::string{}, area->instanceKey});
+                visible.insert(top->instanceKey);
+            }
+    }
+
+    for (const auto& [node, parent] : parents)
+        if (popups.contains(node->instanceKey))
+            setVisible(*node, visible.contains(node->instanceKey));
+
+    if (!active.empty()) {
+        measure();
+        // The provisional layout may fit new grid cells or hide lower-priority controls.
+        // Use instance keys through measurement and restore the authored visibility after the probe.
+        std::unordered_set<std::string> before;
+        visit(visit, root, nullptr, true, [&](LNode& node, LNode*, bool) {
+            if (node.visible)
+                before.insert(node.instanceKey);
+        });
+        Place(root, 0, 0);
+        FitScrollbars(root, true);
+        std::unordered_map<std::string_view, float> topEdges;
+        parents.clear();
+        visit(visit, root, nullptr, true, [&](LNode& node, LNode* parent, bool placed) {
+            parents.emplace(&node, parent);
+            if (placed)
+                topEdges.emplace(node.instanceKey, node.ay);
+        });
+        visible.clear();
+        for (const auto& popup : active) {
+            const auto top = topEdges.find(popup.top), area = topEdges.find(popup.area);
+            if (top == topEdges.end())
+                continue;
+            if (area != topEdges.end() && top->second >= area->second)
+                visible.insert(popup.top);
+            else if (!popup.bottom.empty())
+                visible.insert(popup.bottom);
+        }
+        for (const auto& [node, parent] : parents) {
+            if (popups.contains(node->instanceKey))
+                setVisible(*node, visible.contains(node->instanceKey));
+            else if (!node->visible && before.contains(node->instanceKey))
+                node->visible = true;
+        }
+    }
+    measure();
+}
+
+void Evaluator::FitScrollbars(LNode& node, bool provisional) {
     if (!node.visible)
         return;
     if (node.type == "scroll_view") {
@@ -327,37 +464,42 @@ void Evaluator::FitScrollbars(LNode& node) {
         LNode* thumb = nullptr;
         const auto find = [&](const auto& self, LNode& parent) -> void {
             for (auto& child : parent.kids) {
-                if (!child->visible || child->type == "scroll_view")
+                if (child->type == "scroll_view")
                     continue;
                 if (!viewport && child->id == viewportName)
                     viewport = child.get();
-                if (!track && (child->id == trackName || child->type == "scroll_track"))
+                if (child->id == trackName || (!track && child->type == "scroll_track"))
                     track = child.get();
-                if (!thumb && (child->id == thumbName || child->type == "scrollbar_box"))
+                if (child->id == thumbName || (!thumb && child->type == "scrollbar_box"))
                     thumb = child.get();
                 self(self, *child);
             }
         };
         find(find, node);
-        if (viewport && viewport->h > 0) {
-            float contentHeight = 0;
+        const bool horizontal = thumb && thumb->Str("draggable") == "horizontal";
+        const auto length = [horizontal](const LNode& child) { return horizontal ? child.w : child.h; };
+        const auto start = [horizontal](const LNode& child) { return horizontal ? child.ax : child.ay; };
+        if (viewport && viewport->visible && length(*viewport) > 0) {
+            const float viewportLength = length(*viewport);
+            float contentLength = 0;
             std::vector<LNode*> content;
 
             for (auto& child : viewport->kids) {
                 if (child->visible && child->id == contentName) {
                     content.push_back(child.get());
+                    contentLength = length(*child);
                     break;
                 }
             }
             if (content.empty()) {
                 for (auto& child : viewport->kids) {
-                    if (child->visible && child.get() != track && child.get() != thumb)
+                    if (child->visible && child.get() != track && child.get() != thumb) {
+                        contentLength = std::max(contentLength, start(*child) + length(*child) - start(*viewport));
                         content.push_back(child.get());
+                    }
                 }
             }
-            for (const auto* child : content)
-                contentHeight = std::max(contentHeight, child->ay + child->h - viewport->ay);
-            const float range = std::max(0.f, contentHeight - viewport->h);
+            const float range = std::max(0.f, contentLength - viewportLength);
             float requested = services.scrollOffset;
             if (services.scrollOffsets) {
                 const auto it = services.scrollOffsets->find(node.instanceKey);
@@ -366,10 +508,16 @@ void Evaluator::FitScrollbars(LNode& node) {
             }
             if (!std::isfinite(requested))
                 requested = 0;
-            // jump_to_bottom_on_update follows growing content; #force_scroll_to_end pins the end.
-            bool toEnd = false;
-            if (const auto* force = node.bag.Find("#force_scroll_to_end"); force && Truthy(*force))
-                toEnd = true;
+            // A bound force signal is consumed once, even if its source stays true between ticks.
+            const auto* force = node.bag.Find("#force_scroll_to_end");
+            const bool forceRequested = force && force->BoolOr(false);
+            bool toEnd = forceRequested &&
+                         (!services.scrollForceLatched || !services.scrollForceLatched->contains(node.instanceKey));
+            if (forceRequested && !provisional) {
+                if (services.scrollForceWrites)
+                    services.scrollForceWrites->insert(node.instanceKey);
+                node.bag.Set("#force_scroll_to_end", json::Value(false));
+            }
             if (node.Bool("jump_to_bottom_on_update", false) && services.scrollRanges) {
                 const auto previous = services.scrollRanges->find(node.instanceKey);
                 if (previous == services.scrollRanges->end() || std::abs(previous->second - range) > 1e-3f)
@@ -377,22 +525,51 @@ void Evaluator::FitScrollbars(LNode& node) {
             }
             if (toEnd)
                 requested = range;
-            if (services.scrollWrites) {
+            if (!provisional && services.scrollWrites) {
                 (*services.scrollWrites)["\x01range:" + node.instanceKey] = range;
                 if (toEnd)
                     (*services.scrollWrites)[node.instanceKey] = range;
             }
-            const float offset = std::clamp(requested, 0.f, range);
+            const bool touch = node.Bool("touch_mode", false);
+            const auto fade = touch && services.touchScrollbarAlpha
+                                  ? services.touchScrollbarAlpha(node.instanceKey) : std::nullopt;
+            node.touchScrollbar = thumb && touch;
+            node.scrollGesture = track && thumb && !content.empty();
+            const auto* gesture = node.bag.Find("#gesture_control_enabled");
+            const auto integerFlag = [&](const char* key, bool fallback) {
+                const auto* p = node.p.Find(key);
+                if (!p)
+                    return fallback;
+                return p->BoolOr(p->IsInteger() ? p->IntegerOr() != 0 : fallback);
+            };
+            const bool gestureEnabled = gesture ? gesture->BoolOr(false) : integerFlag("gesture_control_enabled", false);
+            node.scrollGestureMotion = node.scrollGesture && gestureEnabled &&
+                (integerFlag("allow_scroll_even_when_content_fits", true) ||
+                 (!content.empty() && content.front()->h > viewport->h));
+            const float elastic = !toEnd && services.scrollElastic && services.scrollElastic(node.instanceKey)
+                                     ? viewportLength * .25f : 0.f;
+            const float offset = std::clamp(requested, -elastic, range + elastic);
+            if (!provisional && node.touchScrollbar) {
+                thumb->bag.Set("#is_scroll_bar_box", json::Value(true));
+                node.bag.Set("#scroll_bar_visible", json::Value(fade ? *fade > 0 : thumb->visible));
+            }
+            const float positionedOffset = static_cast<float>(std::trunc(double(offset) * 8.) / 8.);
             node.scrollOffset = offset;
             node.scrollRange = range;
+            node.scrollHorizontal = horizontal;
+            node.scrollViewportLength = viewportLength;
             viewport->scrollOffset = offset;
             viewport->scrollRange = range;
             viewport->p.Set("clips_children", json::Value(true));
-            for (auto* child : content)
-                Place(*child, child->ax, child->ay - offset);
+            for (auto* child : content) {
+                child->scrollContent = true;
+                const bool movesHorizontally = child->Str("draggable") == "horizontal";
+                Place(*child, child->ax - (movesHorizontally ? positionedOffset : 0.f),
+                      child->ay - (movesHorizontally ? 0.f : positionedOffset));
+            }
 
             // The bar and track are only shown while there is something to scroll.
-            if (range <= 0 && !node.Bool("scrollbar_always_visible", false)) {
+            if (!provisional && range <= 0 && !node.Bool("scrollbar_always_visible", false)) {
                 const auto panel = node.Str("scroll_box_and_track_panel");
                 const auto hide = [&](const auto& self, LNode& parent) -> void {
                     for (auto& child : parent.kids) {
@@ -408,26 +585,53 @@ void Evaluator::FitScrollbars(LNode& node) {
                 };
                 hide(hide, node);
             }
-            if (track && thumb && track->h > 0 && thumb->w > 0) {
-                const float fraction = contentHeight > viewport->h ? viewport->h / contentHeight : 1.f;
-                const float height = std::clamp(track->h * fraction, std::min(8.f, track->h), track->h);
-                const float travel = std::max(0.f, track->h - height);
-                const float thumbOffset = range > 0 ? offset / range * travel : 0.f;
-                const float width = thumb->w;
-                const float x = thumb->ax;
+            if (!provisional && fade && thumb) {
+                thumb->visible = thumb->paint = *fade > 0;
+                const auto scaleAlpha = [&](const auto& self, LNode& child, float scale) -> void {
+                    child.alpha *= scale;
+                    child.descendantAlpha *= scale;
+                    for (auto& descendant : child.kids)
+                        self(self, *descendant, scale);
+                };
+                for (auto& child : thumb->kids) {
+                    const bool propagates = child->Bool("propagate_alpha", false) ||
+                        (child->bag.Find("#propagateAlpha") && Truthy(*child->bag.Find("#propagateAlpha")));
+                    if (propagates && child->descendantAlpha > 0) {
+                        const float scale = thumb->descendantAlpha * *fade / child->descendantAlpha;
+                        for (auto& descendant : child->kids)
+                            scaleAlpha(scaleAlpha, *descendant, scale);
+                        child->descendantAlpha = thumb->descendantAlpha * *fade;
+                    }
+                    child->alpha = thumb->descendantAlpha * *fade;
+                }
+            }
+            if (track && thumb && length(*track) > 0 && (horizontal ? thumb->h : thumb->w) > 0) {
+                const float trackLength = length(*track);
+                const float fraction = contentLength > viewportLength ? std::max(.1f, viewportLength / contentLength)
+                                                                      : 1.f;
+                const float thumbLength = std::min(trackLength, std::ceil(trackLength * fraction));
+                const float travel = trackLength - thumbLength;
+                const float thumbOffset = range > 0 ? positionedOffset / range * travel : 0.f;
+                const float width = horizontal ? thumbLength : thumb->w;
+                const float height = horizontal ? thumb->h : thumbLength;
+                const float x = horizontal ? track->ax + thumbOffset : thumb->ax;
+                const float y = horizontal ? thumb->ay : track->ay + thumbOffset;
                 Measure(*thumb, width, height, kUnknown, kUnknown, kUnknown, kUnknown, true);
-                Place(*thumb, x, track->ay + thumbOffset);
-                thumb->scrollTrackTop = track->ay;
-                thumb->scrollTrackX = std::min(track->ax, thumb->ax);
-                thumb->scrollTrackWidth =
-                    std::max(track->ax + track->w, thumb->ax + thumb->w) - thumb->scrollTrackX;
-                thumb->scrollTrackHeight = track->h;
+                Place(*thumb, x, y);
+                thumb->scrollHorizontal = horizontal;
+                thumb->scrollViewportLength = viewportLength;
+                thumb->scrollTrackX = horizontal ? track->ax : std::min(track->ax, x);
+                thumb->scrollTrackTop = horizontal ? std::min(track->ay, y) : track->ay;
+                thumb->scrollTrackWidth = horizontal ? trackLength
+                    : std::max(track->ax + track->w, x + width) - thumb->scrollTrackX;
+                thumb->scrollTrackHeight = horizontal ? std::max(track->ay + track->h, y + height) - thumb->scrollTrackTop
+                                                     : trackLength;
                 thumb->scrollMax = range;
             }
         }
     }
     for (auto& child : node.kids)
-        FitScrollbars(*child);
+        FitScrollbars(*child, provisional);
 }
 
 }
