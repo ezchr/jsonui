@@ -30,6 +30,12 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     const bool isGrid = n.type == "grid" || n.type == "grid_page_indicator";
     const auto fit = fittedGrids.find(&n);
     const bool fitted = fit != fittedGrids.end();
+    // "default" is the parent's extent. When the parent is itself sized by its content along a stack panel's
+    // axis, that would be circular (and collapse to zero): the stack then takes its children laid end to end.
+    // common.scroll_bar_and_track sizes the scrollbar column this way ("100%c" around a "default" stack).
+    const bool stackVertical = isStack && StackVertical(n);
+    const bool contentW = fitted || (isStack && !stackVertical && !Known(pw));
+    const bool contentH = fitted || (isStack && stackVertical && !Known(ph));
 
     Dim wd, hd;
     SizeSpecs(n, wd, hd);
@@ -57,8 +63,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = fitted ? kUnknown : pw;
-        ch.defaultValue = fitted ? kUnknown : ph;
+        cw.defaultValue = contentW ? kUnknown : pw;
+        ch.defaultValue = contentH ? kUnknown : ph;
         for (int pass = 0; pass < 2; ++pass) {
             cw.parentX = w;
             cw.parentY = h;
@@ -136,8 +142,8 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         ch.sibling = sibH;
         cw.intrinsic = intrinsicW;
         ch.intrinsic = intrinsicH;
-        cw.defaultValue = fitted ? sumW : pw;
-        ch.defaultValue = fitted ? sumH : ph;
+        cw.defaultValue = contentW ? sumW : pw;
+        ch.defaultValue = contentH ? sumH : ph;
         cw.childrenMax = maxW;
         ch.childrenMax = maxH;
 
