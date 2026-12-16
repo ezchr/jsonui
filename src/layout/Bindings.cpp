@@ -755,7 +755,7 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
                                       v.StringOrEmpty().starts_with('#');
         const bool buttonMappings = key == "button_mappings";
         const bool dynamic = (!literalClipEvent && Dynamic(v)) || buttonMappings;
-        if (dynamicOnly && !dynamic)
+        if (dynamicOnly && !dynamic && key != "font_type")
             continue;
         auto resolved = dynamic ? ResolveValue(n, v, vars) : v;
         if (buttonMappings && resolved.IsArray())
@@ -832,6 +832,19 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
         }
         if (BagOverridesProperty(prop))
             n.p.Set(prop, value);
+    }
+
+    // Expose the font chosen by the native host to both layout and its scene renderer.
+    if (n.IsLabel() && services.resolveFont && !services.fonts) {
+        const auto* backup = n.Get("backup_font_type");
+        if (backup && backup->IsString() && !backup->StringOrEmpty().empty()) {
+            const auto primary = FindFontKind(n.Str("font_type"));
+            if (!primary || services.resolveFont(*primary) != *primary) {
+                const auto fallback = FindFontKind(backup->StringOrEmpty());
+                if (fallback && services.resolveFont(*fallback) == *fallback)
+                    n.p.Set("font_type", *backup);
+            }
+        }
     }
 }
 
