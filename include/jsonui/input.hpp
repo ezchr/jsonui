@@ -87,6 +87,9 @@ class input_router {
     std::vector<input_event> key(const frame& scene, edit_key command, bool extend = false);
     // Selects (true) or deselects (false) the focused edit box for typing.
     std::vector<input_event> select_edit(const frame& scene, bool selected);
+    bool page_scroll_tracks = true;
+    // Wheel deltas are in notches, positive towards the start. scroll() accepts logical units.
+    std::vector<input_event> wheel(const frame& scene, float x, float y, float notches);
     std::vector<input_event> scroll(const frame& scene, float x, float y, float amount);
     std::vector<input_event> scroll(const frame& scene, float x, float y, float horizontal, float vertical);
     // A controller/keyboard button (e.g. "button.menu_exit") going down or up: routes it through the
@@ -121,7 +124,8 @@ class input_router {
     struct capture {
         input_event event;
         float offset = 0;
-        double last_value = 0;
+        double last_value = 0, scroll_origin = 0;
+        bool track_press = false;
         float start_x = 0, start_y = 0;
         float gesture_x = 0, gesture_y = 0;
         bool swiped = false;

@@ -47,6 +47,11 @@ int main() {
     value document;
     std::string error;
     CHECK(value::Parse(R"JSON({"namespace":"widgets",
+      "book":{"type":"scroll_view","scroll_speed":10,"scroll_content":"paper",
+          "scrollbar_box":"thumb","scrollbar_track":"track","controls":[
+          {"paper":{"type":"button","anchor_from":"top_left","anchor_to":"top_left","size":[80,300]}},
+          {"track":{"type":"scroll_track","size":[10,100],"anchor_from":"top_right","anchor_to":"top_right"}},
+          {"thumb":{"type":"scrollbar_box","size":[10,20],"anchor_from":"top_right","anchor_to":"top_right"}}]},
       "scroll":{"type":"screen","controls":[{"scroller":{"type":"scroll_view","size":[100,100],"anchor_from":"top_left","anchor_to":"top_left","offset":[5,5],
           "scroll_view_port":"vp","scroll_content":"rows","scrollbar_track":"rail","scrollbar_box":"thumb","controls":[
           {"vp":{"type":"panel","size":[80,100],"anchor_from":"top_left","anchor_to":"top_left","controls":[{"rows":{"type":"panel","size":[80,250],"anchor_from":"top_left","anchor_to":"top_left","controls":[{"item":{"type":"button","size":[20,20],"anchor_from":"top_left","anchor_to":"top_left","offset":[0,160]}}]}}]}},
@@ -74,7 +79,33 @@ int main() {
           {"thumb":{"type":"scrollbar_box","draggable":"horizontal","size":[85,10],
               "anchor_from":"top_left","anchor_to":"top_left","offset":[0,85]}}
         ]}}]}
-    })JSON", document, error));
+    })JSON",
+                       document, error));
+    for (bool page : {true, false}) {
+        auto book = ctx.create_document(document, "widgets.book");
+        input_router input;
+        input.page_scroll_tracks = page;
+        const auto layout = [&]() -> const frame& {
+            return book.layout({100, 100});
+        };
+        const auto y = [&] {
+            return get(layout(), "book").scroll_offset;
+        };
+        const auto& start = layout();
+        CHECK(get(start, "book").scroll_thumb_index < start.controls.size());
+        book.apply_input(input.wheel(start, 15, 10, -2));
+        book.apply_input(input.wheel(start, 15, 10, -2));
+        CHECK(y() == 40 && get(layout(), "paper").bounds.y == -40);
+        book.apply_input(input.press(layout(), 2, 95, 80));
+        book.apply_input(input.release(layout(), 2, 95, 80));
+        CHECK(y() == (page ? 140 : 160));
+        const float old = y();
+        const float grab = get(layout(), "thumb").bounds.y + 4;
+        book.apply_input(input.press(layout(), 3, 95, grab));
+        book.apply_input(input.move(layout(), 3, 75, grab - 16));
+        book.apply_input(input.release(layout(), 3, 75, grab - 16));
+        CHECK(y() == old - 40 && close(get(layout(), "thumb").bounds.y, y() * .4f));
+    }
     auto scroll = ctx.create_document(document, "widgets.scroll");
     input_router scroll_router;
     const auto& before = scroll.layout({120, 120});
@@ -92,7 +123,12 @@ int main() {
     CHECK(close(get(scroll.layout({120, 120}), "thumb").bounds.y, 65));
     scroll.apply_input(scroll_router.release(scroll.layout({120, 120}), 1, 100, 200));
     scroll.apply_input(scroll_router.press(scroll.layout({120, 120}), 2, 100, 5));
-    CHECK(close(get(scroll.layout({120, 120}), "scroller").scroll_offset, 0));
+    CHECK(close(get(scroll.layout({120, 120}), "scroller").scroll_offset, 50));
+    scroll.apply_input(scroll_router.move(scroll.layout({120, 120}), 2, 100, 90));
+    CHECK(close(get(scroll.layout({120, 120}), "scroller").scroll_offset, 50));
+    scroll.apply_input(scroll_router.release(scroll.layout({120, 120}), 2, 100, 90));
+    scroll.apply_input(scroll_router.wheel(scroll.layout({120, 120}), 10, 10, -2));
+    CHECK(close(get(scroll.layout({120, 120}), "scroller").scroll_offset, 82));
 
     auto horizontal = ctx.create_document(document, "widgets.horizontal_scroll");
     input_router horizontal_router;
@@ -121,18 +157,19 @@ int main() {
     horizontal.apply_input(horizontal_router.press(shifted, 3, grab, 95));
     CHECK(horizontal_router.move(horizontal.layout({120, 120}), 3, grab, 110).empty());
     horizontal.apply_input(horizontal_router.move(horizontal.layout({120, 120}), 3, grab + 17, 110));
-    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 270));
+    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 70.f + 17.f * 920.f / 76.f));
     horizontal.apply_input(horizontal_router.move(horizontal.layout({120, 120}), 3, 110, 110));
     const auto& right = horizontal.layout({120, 120});
     CHECK(close(get(right, "scroller").scroll_offset, 920));
     CHECK(close(get(right, "thumb").bounds.x, 81));
     horizontal.apply_input(horizontal_router.release(right, 3, 110, 110));
     horizontal.apply_input(horizontal_router.press(horizontal.layout({120, 120}), 4, 22, 95));
-    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 160));
+    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 840));
     horizontal.apply_input(horizontal_router.release(horizontal.layout({120, 120}), 4, 22, 95));
     horizontal.apply_input(horizontal_router.press(horizontal.layout({120, 120}), 4, 5, 95));
-    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 0));
+    CHECK(close(get(horizontal.layout({120, 120}), "scroller").scroll_offset, 760));
     horizontal.apply_input(horizontal_router.release(horizontal.layout({120, 120}), 4, 5, 95));
+    horizontal.apply_input(horizontal_router.scroll(horizontal.layout({120, 120}), 15, 10, -920, 0));
     horizontal.apply_input(horizontal_router.scroll(horizontal.layout({120, 120}), 15, 10, .1f, 0.f));
     const auto& substep = horizontal.layout({120, 120});
     CHECK(close(get(substep, "scroller").scroll_offset, .1));

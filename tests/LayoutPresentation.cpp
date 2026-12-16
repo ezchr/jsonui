@@ -66,8 +66,51 @@ void retained_layout_test() {
     cache.Reset();
     evaluate(240);
     services.scrollOffset = 12.f;
-    evaluate(240);
-    assert(!cache.keptLayout);
+    assert(evaluate(240)->scrollRange == 0 && cache.keptLayout);
+}
+
+void retained_scroll_test() {
+    EmptyData data;
+    UiServices services;
+    services.cacheHostReads = true;
+    services.hostWidgetPresentation = true;
+    AnimHost anim;
+    services.anim = &anim;
+    EvaluationCache cache;
+    Node root;
+    root.name = root.path = "view";
+    root.type = "scroll_view";
+    using V = json::Value;
+    root.props.Set("scroll_content", V("paper"));
+    const auto add = [&](const char* id, const char* type, int w, int h) -> Node& {
+        auto& node = *root.children.emplace_back(std::make_unique<Node>());
+        node.name = node.path = id;
+        node.type = type;
+        node.props.Set("size", V(V::Array{V(w), V(h)}));
+        node.props.Set("anchor_from", V("top_left"));
+        node.props.Set("anchor_to", V("top_left"));
+        return node;
+    };
+    add("paper", "panel", 80, 300);
+    add("scrollbar_track", "scroll_track", 10, 100);
+    add("scrollbar_box", "scrollbar_box", 10, 20).props.Set("draggable", V("vertical"));
+    add("fixed", "panel", 10, 20);
+    for (const float request : {0.f, 40.f, 140.f, 100.f, 100.f, 300.f, -10.f, .2f, 0.f}) {
+        ++anim.now;
+        services.scrollOffset = request;
+        const auto* view = EvaluateTree(root, data, services, cache, 100, 100);
+        const auto offset = std::clamp(request, 0.f, 200.f);
+        assert(view->scrollViewport && view->scrollRange == 200 && view->scrollOffset == offset);
+        assert(near(view->kids[0]->ay, -std::trunc(offset * 8.f) / 8.f));
+        assert(near(view->kids[2]->ay, offset * .4f) && view->kids[2]->h == 20);
+        assert(view->kids[1]->ay == 0 && view->kids[3]->ay == 0);
+        const auto fresh = EvaluateTree(root, data, services, 100, 100);
+        assert(cache.Digest() == LayoutDigest(*view));
+        for (size_t i = 0; i < view->kids.size(); ++i) {
+            assert(near(view->kids[i]->ay, fresh->kids[i]->ay));
+            assert(near(view->kids[i]->h, fresh->kids[i]->h));
+        }
+    }
 }
 
 void native_backup_font_test() {
@@ -275,6 +318,7 @@ void layout_tests() {
 }
 int main() {
     retained_layout_test();
+    retained_scroll_test();
     hover_tests();
     native_backup_font_test();
     for (bool external : {false,true}) for (bool incremental : {false,true}) authored_hover_tests(external,incremental);

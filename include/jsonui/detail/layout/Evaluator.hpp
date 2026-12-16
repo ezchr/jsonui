@@ -56,6 +56,12 @@ class Evaluator {
     }
 
     bool mayKeepLayout = false, keptLayout = false;
+    // Valid only for a fully adopted, single ordinary scroll view.
+    LNode* retainedView = nullptr;
+    LNode* retainedViewport = nullptr;
+    LNode* retainedThumb = nullptr;
+    std::vector<LNode*> retainedContent;
+    bool UpdateScrollPlacement();
     bool hasScroll = false, hasSlider = false, hasTooltip = false;
     void NoteType(std::string_view type) {
         hasScroll |= type == "scroll_view";

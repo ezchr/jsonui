@@ -471,13 +471,16 @@ static const char* preview_scroll(float x, float y, float horizontal, float vert
     if (!active)
         return nullptr;
     const auto& scene = active->layout(viewport);
-    auto list = ::input.scroll(scene, x, y, horizontal, vertical);
-    for (auto& event : list) {
-        const auto control = std::ranges::find(scene.controls, event.path, &jsonui::control::path);
-        const auto* setting = control == scene.controls.end() ? nullptr : control->properties.Find("scroll_speed");
-        const float configured = setting ? static_cast<float>(setting->NumberOr(15)) : 15.f;
-        event.wheel *= std::isfinite(configured) ? configured : 15.f;
-    }
+    auto list = horizontal == 0.f ? ::input.wheel(scene, x, y, -vertical)
+                                  : ::input.scroll(scene, x, y, horizontal, vertical);
+    if (horizontal != 0.f)
+        for (auto& event : list) {
+            const auto control = std::ranges::find(scene.controls, event.path, &jsonui::control::path);
+            const auto* setting =
+                control == scene.controls.end() ? nullptr : control->properties.Find("scroll_speed");
+            const float configured = setting ? static_cast<float>(setting->NumberOr(16)) : 16.f;
+            event.wheel *= std::isfinite(configured) ? std::clamp(configured, 0.f, 65536.f) : 16.f;
+        }
     return events(list);
 }
 

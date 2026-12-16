@@ -36,7 +36,8 @@ void ResetLayout(LNode& n) {
     n.scrollOffset = n.scrollRange = 0;
     n.scrollGesture = n.scrollGestureMotion = n.touchScrollbar = false;
     n.scrollViewportLength = 0;
-    n.scrollContent = n.scrollHorizontal = false;
+    n.scrollClipSource = nullptr;
+    n.scrollViewport = n.scrollContent = n.scrollHorizontal = false;
     n.sliderStart = n.sliderEnd = 0;
     n.sliderThumb = {};
     n.sliderVertical = false;
@@ -238,9 +239,26 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     const auto visit = [&](const auto& self, LNode& n) -> bool {
         auto& memo = *n.memo;
         NoteType(n.type);
-        // Scroll positions and grid dimensions can be read after instantiation, outside memo.reads.
-        if (hasScroll || n.type == "grid" || n.type == "grid_page_indicator")
-            mayKeepLayout = false;
+        // Grid fitting and dynamic widget motion still require full placement. Collect
+        // scroll roles during dependency validation, without a second tree search.
+        if (mayKeepLayout) {
+            if (n.type == "grid" || n.type == "grid_page_indicator")
+                mayKeepLayout = false;
+            if (n.type == "scroll_view") {
+                if (retainedView || !n.visible || n.scrollViewportLength <= 0 ||
+                    n.Bool("touch_mode", false) || n.Bool("jump_to_bottom_on_update", false) ||
+                    n.bag.Find("#force_scroll_to_end") ||
+                    (services.scrollElastic && services.scrollElastic(n.instanceKey)))
+                    mayKeepLayout = false;
+                retainedView = &n;
+            }
+            if (n.scrollContent)
+                retainedContent.push_back(&n);
+            if (n.scrollViewport)
+                retainedViewport = &n;
+            if (n.scrollMax > 0)
+                retainedThumb = &n;
+        }
         memo.adopted = false;
         memo.nextRank = 0;
         // The root has no ancestor to be reused with, except for reads of the whole tree.
@@ -265,6 +283,8 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
         return stale;
     };
     visit(visit, *root);
+    if (hasScroll && (!retainedViewport || !retainedView || hasTooltip || hasSlider))
+        mayKeepLayout = false;
     // Top-down: a control that reads above itself is valid only while the ancestor it reaches is
     // unchanged; an ancestor is stale when anything under it is, so a stale parent decides.
     // When factories or collections changed, whole-tree lookups depend on the whole tree.

@@ -370,7 +370,9 @@ struct LNode {
     float scrollOffset = 0, scrollRange = 0;
     bool scrollGesture = false, scrollGestureMotion = false, touchScrollbar = false;
     float scrollViewportLength = 0;
-    bool scrollContent = false;
+    bool scrollContent = false, scrollViewport = false;
+    // During projection the content may be a sibling of its named viewport.
+    const LNode* scrollClipSource = nullptr;
     bool scrollHorizontal = false;
     float sliderStart = 0, sliderEnd = 0;
     std::array<float, 4> sliderThumb{};
@@ -436,7 +438,7 @@ class EvaluationCache {
             tree_.reset();
         root_ = nullptr;
         digest_.reset();
-        keptLayout = false;
+        keptLayout = scrollPlacementOnly = false;
     }
 
     const LNode* Tree() const noexcept {
@@ -448,6 +450,8 @@ class EvaluationCache {
 
     // True only when the entire previous layout, including its placement, survived this pass.
     bool keptLayout = false;
+    // Identical controls and paint properties, with new scroll placement and clips.
+    bool scrollPlacementOnly = false;
     // Number of controls moved over from the previous tree and instantiated anew.
     std::size_t reusedControls = 0;
     std::size_t rebuiltControls = 0;

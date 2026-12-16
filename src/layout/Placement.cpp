@@ -479,6 +479,54 @@ void Evaluator::LayoutTooltips(LNode& root, float width, float height) {
     measure();
 }
 
+namespace {
+float ScrollRequest(const UiServices& services, const LNode& view) {
+    float request = services.scrollOffset;
+    if (services.scrollOffsets) {
+        if (const auto it = services.scrollOffsets->find(view.instanceKey);
+            it != services.scrollOffsets->end())
+            request = it->second;
+    }
+    return std::isfinite(request) ? request : 0.f;
+}
+
+float ScrollPixels(float offset, float range) {
+    // Keep subpixel requests for input. Both ends must be exactly reachable.
+    return offset == range ? offset : std::trunc(offset * 8.f) * .125f;
+}
+
+void ShiftSubtree(LNode& node, float dx, float dy) {
+    node.ax += dx;
+    node.ay += dy;
+    for (auto& child : node.kids)
+        ShiftSubtree(*child, dx, dy);
+}
+}
+
+bool Evaluator::UpdateScrollPlacement() {
+    auto& view = *retainedView;
+    const float range = view.scrollRange;
+    if (services.scrollWrites)
+        (*services.scrollWrites)["\x01range:" + view.instanceKey] = range;
+    const float next = std::clamp(ScrollRequest(services, view), 0.f, range);
+    if (view.scrollOffset == next)
+        return false;
+    const bool horizontal = view.scrollHorizontal;
+    const float delta = ScrollPixels(view.scrollOffset, range) - ScrollPixels(next, range);
+    view.scrollOffset = retainedViewport->scrollOffset = next;
+    if (delta != 0)
+        for (auto* content : retainedContent)
+            ShiftSubtree(*content, horizontal ? delta : 0, horizontal ? 0 : delta);
+    if (auto* thumb = retainedThumb; thumb && range > 0) {
+        const float travel =
+            horizontal ? thumb->scrollTrackWidth - thumb->w : thumb->scrollTrackHeight - thumb->h;
+        const float at = next / range * travel;
+        ShiftSubtree(*thumb, horizontal ? thumb->scrollTrackX + at - thumb->ax : 0,
+                     horizontal ? 0 : thumb->scrollTrackTop + at - thumb->ay);
+    }
+    return true;
+}
+
 void Evaluator::FitScrollbars(LNode& node, bool provisional) {
     if (!node.visible)
         return;
@@ -490,10 +538,15 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
         const std::string trackName = node.Str("scrollbar_track", "scrollbar_track");
         const std::string thumbName = node.Str("scrollbar_box", "scrollbar_box");
         LNode* viewport = nullptr;
+        LNode* namedContent = nullptr;
         LNode* track = nullptr;
         LNode* thumb = nullptr;
         const auto find = [&](const auto& self, LNode& parent) -> void {
             for (auto& child : parent.kids) {
+                if (!child->visible && child->type != "scrollbar_box" && child->type != "scroll_track")
+                    continue;
+                if (!namedContent && child->id == contentName)
+                    namedContent = child.get();
                 if (child->type == "scroll_view")
                     continue;
                 if (!viewport && child->id == viewportName)
@@ -506,38 +559,50 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
             }
         };
         find(find, node);
-        const bool horizontal = thumb && thumb->Str("draggable") == "horizontal";
-        const auto length = [horizontal](const LNode& child) { return horizontal ? child.w : child.h; };
-        const auto start = [horizontal](const LNode& child) { return horizontal ? child.ax : child.ay; };
-        if (viewport && viewport->visible && length(*viewport) > 0) {
-            const float viewportLength = length(*viewport);
-            float contentLength = 0;
-            std::vector<LNode*> content;
-
-            for (auto& child : viewport->kids) {
-                if (child->visible && child->id == contentName) {
+        // A scroll view may own its content directly. Resolve named content through
+        // wrappers, but never borrow a nested scroller's track, viewport or rows.
+        if (!viewport)
+            viewport = &node;
+        std::vector<LNode*> content;
+        if (namedContent && namedContent != viewport)
+            content.push_back(namedContent);
+        else
+            for (auto& child : viewport->kids)
+                if (child->visible && child.get() != track && child.get() != thumb)
                     content.push_back(child.get());
-                    contentLength = length(*child);
-                    break;
-                }
-            }
-            if (content.empty()) {
-                for (auto& child : viewport->kids) {
-                    if (child->visible && child.get() != track && child.get() != thumb) {
-                        contentLength = std::max(contentLength, start(*child) + length(*child) - start(*viewport));
-                        content.push_back(child.get());
-                    }
-                }
-            }
+
+        const auto& bounds = namedContent ? *namedContent : *viewport;
+        float endX = bounds.ax + bounds.w, endY = bounds.ay + bounds.h;
+        const auto extend = [&](const auto& self, const LNode& item) -> void {
+            if (!item.visible)
+                return;
+            endX = std::max(endX, item.ax + item.w);
+            endY = std::max(endY, item.ay + item.h);
+            if (item.type != "scroll_view" && !item.Bool("clips_children", false))
+                for (const auto& child : item.kids)
+                    self(self, *child);
+        };
+        if (namedContent && namedContent != viewport) {
+            for (const auto& child : namedContent->kids)
+                extend(extend, *child);
+        } else {
+            for (const auto* child : content)
+                extend(extend, *child);
+        }
+        const float spanX = endX - (namedContent ? std::min(viewport->ax, namedContent->ax) : viewport->ax);
+        const float spanY = endY - (namedContent ? std::min(viewport->ay, namedContent->ay) : viewport->ay);
+        const auto direction = thumb ? thumb->Str("draggable") : std::string{};
+        const bool horizontal =
+            direction == "horizontal" ||
+            (direction != "vertical" && (node.Str("orientation") == "horizontal" ||
+                                         (namedContent && namedContent->Str("draggable") == "horizontal") ||
+                                         (spanY <= viewport->h && spanX > viewport->w)));
+        const auto length = [horizontal](const LNode& child) { return horizontal ? child.w : child.h; };
+        if (viewport->visible && length(*viewport) > 0) {
+            const float viewportLength = length(*viewport);
+            const float contentLength = horizontal ? spanX : spanY;
             const float range = std::max(0.f, contentLength - viewportLength);
-            float requested = services.scrollOffset;
-            if (services.scrollOffsets) {
-                const auto it = services.scrollOffsets->find(node.instanceKey);
-                if (it != services.scrollOffsets->end())
-                    requested = it->second;
-            }
-            if (!std::isfinite(requested))
-                requested = 0;
+            float requested = ScrollRequest(services, node);
             // A bound force signal is consumed once, even if its source stays true between ticks.
             const auto* force = node.bag.Find("#force_scroll_to_end");
             const bool forceRequested = force && force->BoolOr(false);
@@ -550,7 +615,7 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
             }
             if (node.Bool("jump_to_bottom_on_update", false) && services.scrollRanges) {
                 const auto previous = services.scrollRanges->find(node.instanceKey);
-                if (previous == services.scrollRanges->end() || std::abs(previous->second - range) > 1e-3f)
+                if (previous == services.scrollRanges->end() || range > previous->second + 1e-3f)
                     toEnd = true;
             }
             if (toEnd)
@@ -573,9 +638,9 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                 return p->BoolOr(p->IsInteger() ? p->IntegerOr() != 0 : fallback);
             };
             const bool gestureEnabled = gesture ? gesture->BoolOr(false) : integerFlag("gesture_control_enabled", false);
-            node.scrollGestureMotion = node.scrollGesture && gestureEnabled &&
-                (integerFlag("allow_scroll_even_when_content_fits", true) ||
-                 (!content.empty() && content.front()->h > viewport->h));
+            node.scrollGestureMotion =
+                node.scrollGesture && gestureEnabled &&
+                (integerFlag("allow_scroll_even_when_content_fits", true) || range > 0);
             const float elastic = !toEnd && services.scrollElastic && services.scrollElastic(node.instanceKey)
                                      ? viewportLength * .25f : 0.f;
             const float offset = std::clamp(requested, -elastic, range + elastic);
@@ -583,19 +648,22 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                 thumb->bag.Set("#is_scroll_bar_box", json::Value(true));
                 node.bag.Set("#scroll_bar_visible", json::Value(fade ? *fade > 0 : thumb->visible));
             }
-            const float positionedOffset = static_cast<float>(std::trunc(double(offset) * 8.) / 8.);
+            const float positionedOffset = ScrollPixels(offset, range);
             node.scrollOffset = offset;
             node.scrollRange = range;
             node.scrollHorizontal = horizontal;
             node.scrollViewportLength = viewportLength;
+            viewport->scrollViewport = true;
+            viewport->scrollHorizontal = horizontal;
             viewport->scrollOffset = offset;
             viewport->scrollRange = range;
             viewport->p.Set("clips_children", json::Value(true));
             for (auto* child : content) {
                 child->scrollContent = true;
-                const bool movesHorizontally = child->Str("draggable") == "horizontal";
-                Place(*child, child->ax - (movesHorizontally ? positionedOffset : 0.f),
-                      child->ay - (movesHorizontally ? 0.f : positionedOffset));
+                child->scrollClipSource = viewport;
+                if (positionedOffset != 0)
+                    ShiftSubtree(*child, horizontal ? -positionedOffset : 0.f,
+                                 horizontal ? 0.f : -positionedOffset);
             }
 
             // The bar and track are only shown while there is something to scroll.
@@ -615,7 +683,8 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                 };
                 hide(hide, node);
             }
-            if (!provisional && fade && thumb) {
+            if (!provisional && fade && thumb &&
+                (range > 0 || node.Bool("scrollbar_always_visible", false))) {
                 thumb->visible = thumb->paint = *fade > 0;
                 const auto scaleAlpha = [&](const auto& self, LNode& child, float scale) -> void {
                     child.alpha *= scale;
@@ -639,9 +708,17 @@ void Evaluator::FitScrollbars(LNode& node, bool provisional) {
                 const float trackLength = length(*track);
                 const float fraction = contentLength > viewportLength ? std::max(.1f, viewportLength / contentLength)
                                                                       : 1.f;
-                const float thumbLength = std::min(trackLength, std::ceil(trackLength * fraction));
+                // Respect a fixed authored thumb. A full-track template is auto-sized.
+                float thumbLength = std::min(trackLength, std::ceil(trackLength * fraction));
+                const auto* size = thumb->Get("size");
+                const size_t axis = horizontal ? 0 : 1;
+                if (size && size->ArrayOrEmpty().size() > axis && size->ArrayOrEmpty()[axis].IsNumber() &&
+                    length(*thumb) > 0 && length(*thumb) < trackLength)
+                    thumbLength = length(*thumb);
+                if (range > 0 && trackLength > 1)
+                    thumbLength = std::min(thumbLength, trackLength - 1);
                 const float travel = trackLength - thumbLength;
-                const float thumbOffset = range > 0 ? positionedOffset / range * travel : 0.f;
+                const float thumbOffset = range > 0 ? std::clamp(offset / range, 0.f, 1.f) * travel : 0.f;
                 const float width = horizontal ? thumbLength : thumb->w;
                 const float height = horizontal ? thumb->h : thumbLength;
                 const float x = horizontal ? track->ax + thumbOffset : thumb->ax;

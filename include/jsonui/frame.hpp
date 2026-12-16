@@ -55,6 +55,7 @@ struct control {
     std::optional<std::array<float, 4>> nine_slice_override;
     bool scroll_gesture = false, scroll_gesture_motion = false, touch_scrollbar = false;
     std::string text_binding;
+    std::size_t scroll_thumb_index = no_control;
 };
 
 enum class command_kind { image, label, custom };

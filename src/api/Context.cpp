@@ -96,12 +96,17 @@ struct clip_event_state {
 };
 
 void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std::optional<rect> mask = {},
-          bool clipping = true, bool draw_subtree = true, std::size_t parent = no_control) {
+          bool clipping = true, bool draw_subtree = true, std::size_t parent = no_control,
+          std::size_t* retained = nullptr) {
     if (!n.visible || !n.paint)
         return;
     const rect bounds{n.ax, n.ay, n.w, n.h};
     const auto viewport = rect{0, 0, out.viewport.width, out.viewport.height};
     clipping = clip_flag(n, "allow_clipping", clipping);
+    if (const auto* port = n.scrollClipSource) {
+        const rect box{port->ax, port->ay, port->w, port->h};
+        mask = mask ? intersect(*mask, box) : box;
+    }
     if (clip_flag(n, "clips_children", false)) {
         const float width = std::max(0.f, bounds.width), height = std::max(0.f, bounds.height);
         if (mask && draw_subtree)
@@ -129,44 +134,61 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
         }
     }
     const auto clip = clipping && mask ? intersect(viewport, *mask) : viewport;
-    const auto index = out.controls.size();
-    out.controls.push_back({n.id, n.instanceKey, n.type, n.collection, n.index, n.layer, bounds,
-                            clip, n.alpha, n.enabled, n.text, n.p, n.bag, n.lines,
-                            parent, n.scrollOffset, n.scrollRange});
-    auto& control = out.controls.back();
-    control.scroll_content = n.scrollContent;
-    control.scroll_horizontal = n.scrollHorizontal;
-    control.scroll_viewport_length = n.scrollViewportLength;
-    if (n.IsImage() || n.IsLabel()) {
-        auto* color = control.properties.Find("color");
-        if (color)
-            *color = engine::ReadUiColor(*color, engine::WhiteUiColor(), true);
-        if (n.IsLabel())
-            if (auto* locked = control.properties.Find("locked_color"))
-                *locked = engine::ReadUiColor(*locked, color ? *color : engine::WhiteUiColor(), true);
-    }
-    control.slider_start = n.sliderStart;
-    control.slider_end = n.sliderEnd;
-    control.slider_thumb = {n.sliderThumb[0], n.sliderThumb[1], n.sliderThumb[2], n.sliderThumb[3]};
-    control.slider_vertical = n.sliderVertical;
-    control.slider_progress_ratio = n.sliderProgressRatio;
-    control.nine_slice_override = n.nineSliceOverride;
-    control.cycle_page = n.cyclePage;
-    control.cycle_pages = n.cyclePages;
-    control.wheel_slice = n.wheelSlice;
-    control.wheel_states = n.wheelStates;
-    control.scroll_gesture = n.scrollGesture;
-    control.scroll_gesture_motion = n.scrollGestureMotion;
-    control.touch_scrollbar = n.touchScrollbar;
-    control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
-    control.scroll_max = n.scrollMax;
-    if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
-        control.binding_specs = n.src->bindings;
-    if (n.bag.Find("#edit_display_text")) {
-        const auto* source = n.src->props.Find("text");
-        if (source && source->IsString() && source->StringOrEmpty().starts_with('#')) {
-            control.text_binding = source->StringOrEmpty();
+    const auto index = retained ? (*retained)++ : out.controls.size();
+    if (retained) {
+        // A single scroll-only pass preserves the preorder of every painted node.
+        // Reuse owned strings, bindings, property bags and lines. Recompute clipping
+        // and the draw list, since rows can enter or leave the viewport.
+        auto& control = out.controls[index];
+        control.bounds = bounds;
+        control.clip = clip;
+        control.scroll_offset = n.scrollOffset;
+    } else {
+        out.controls.push_back({n.id, n.instanceKey, n.type, n.collection, n.index, n.layer, bounds, clip,
+                                n.alpha, n.enabled, n.text, n.p, n.bag, n.lines, parent, n.scrollOffset,
+                                n.scrollRange});
+        auto& control = out.controls.back();
+        control.scroll_content = n.scrollContent;
+        control.scroll_horizontal = n.scrollHorizontal;
+        control.scroll_viewport_length = n.scrollViewportLength;
+        if (n.IsImage() || n.IsLabel()) {
+            auto* color = control.properties.Find("color");
+            if (color)
+                *color = engine::ReadUiColor(*color, engine::WhiteUiColor(), true);
+            if (n.IsLabel())
+                if (auto* locked = control.properties.Find("locked_color"))
+                    *locked = engine::ReadUiColor(*locked, color ? *color : engine::WhiteUiColor(), true);
+        }
+        control.slider_start = n.sliderStart;
+        control.slider_end = n.sliderEnd;
+        control.slider_thumb = {n.sliderThumb[0], n.sliderThumb[1], n.sliderThumb[2], n.sliderThumb[3]};
+        control.slider_vertical = n.sliderVertical;
+        control.slider_progress_ratio = n.sliderProgressRatio;
+        control.nine_slice_override = n.nineSliceOverride;
+        control.cycle_page = n.cyclePage;
+        control.cycle_pages = n.cyclePages;
+        control.wheel_slice = n.wheelSlice;
+        control.wheel_states = n.wheelStates;
+        control.scroll_gesture = n.scrollGesture;
+        control.scroll_gesture_motion = n.scrollGestureMotion;
+        control.touch_scrollbar = n.touchScrollbar;
+        control.scroll_track = {n.scrollTrackX, n.scrollTrackTop, n.scrollTrackWidth, n.scrollTrackHeight};
+        control.scroll_max = n.scrollMax;
+        if (n.scrollMax > 0)
+            for (auto at = parent; at != no_control; at = out.controls[at].parent_index) {
+                if (out.controls[at].type == "scroll_view") {
+                    out.controls[at].scroll_thumb_index = index;
+                    break;
+                }
+            }
+        if (n.type == "slider" || n.type == "toggle" || n.type == "edit_box" || n.type == "dropdown")
             control.binding_specs = n.src->bindings;
+        if (n.bag.Find("#edit_display_text")) {
+            const auto* source = n.src->props.Find("text");
+            if (source && source->IsString() && source->StringOrEmpty().starts_with('#')) {
+                control.text_binding = source->StringOrEmpty();
+                control.binding_specs = n.src->bindings;
+            }
         }
     }
     if (draw_subtree) {
@@ -183,7 +205,7 @@ void emit(frame& out, const engine::LNode& n, clip_event_state& clip_events, std
         }
     }
     for (auto& kid : n.kids)
-        emit(out, *kid, clip_events, mask, clipping, draw_subtree, index);
+        emit(out, *kid, clip_events, mask, clipping, draw_subtree, index, retained);
 }
 
 struct data_source final : engine::UiData {
@@ -922,10 +944,15 @@ const frame& screen::layout(extent viewport) {
         // pass can reuse the public frame, which owns copies of the controls and property bags.
         reuseOutput = result && p->cache.keptLayout && p->stats.passes == 1;
         if (!reuseOutput) {
-            p->output.controls.clear();
             p->output.draws.clear();
-            if (result)
-                emit(p->output, *result, p->clipEvents);
+            if (result && p->cache.scrollPlacementOnly && p->stats.passes == 1) {
+                std::size_t cursor = 0;
+                emit(p->output, *result, p->clipEvents, {}, true, true, no_control, &cursor);
+            } else {
+                p->output.controls.clear();
+                if (result)
+                    emit(p->output, *result, p->clipEvents);
+            }
         }
     } else {
         p->output.controls.clear();

@@ -1175,7 +1175,7 @@ namespace {
 std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiServices& services, float guiW,
                                 float guiH, bool memoize, std::unique_ptr<LNode>* previous,
                                 std::size_t* reused, std::size_t* rebuilt = nullptr,
-                                bool* keptLayout = nullptr) {
+                                bool* keptLayout = nullptr, bool* scrollPlacementOnly = nullptr) {
     layout::Evaluator evaluator(data, services);
     evaluator.EnableMemo(memoize);
     if (AnimHost* host = services.anim) {
@@ -1249,8 +1249,11 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
                 rec.transitionUntil = host->now;
     }
     if (evaluator.keptLayout) {
+        const bool changed = evaluator.hasScroll && evaluator.UpdateScrollPlacement();
         if (keptLayout)
-            *keptLayout = true;
+            *keptLayout = !changed;
+        if (scrollPlacementOnly)
+            *scrollPlacementOnly = changed;
         return tree;
     }
     if (!services.hostWidgetPresentation || services.hostWidgetAnimationState) {
@@ -1364,14 +1367,14 @@ const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices
     cache.guiScale_ = services.guiScale;
     cache.hostPresentation_ = services.hostWidgetPresentation;
     cache.hostAnimations_ = services.hostWidgetAnimationState;
-    cache.keptLayout = false;
+    cache.keptLayout = cache.scrollPlacementOnly = false;
     cache.anim_ = services.anim;
     cache.rootKey_ = rootKey;
     auto previous = std::move(cache.tree_);
     std::size_t reused = 0;
     std::size_t rebuilt = 0;
     cache.tree_ = Evaluate(root, data, services, guiW, guiH, true, previous ? &previous : nullptr, &reused,
-                           &rebuilt, &cache.keptLayout);
+                           &rebuilt, &cache.keptLayout, &cache.scrollPlacementOnly);
     if (cache.retainRetired && previous)
         cache.retired_.push_back(std::move(previous));
     if (!cache.keptLayout)
