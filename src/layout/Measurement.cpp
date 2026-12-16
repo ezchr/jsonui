@@ -105,7 +105,7 @@ void Evaluator::MeasureLabel(LNode& n, float wrap, float& iw, float& ih) {
     LayoutText(plain, scale, font, wrap, lines, width, n.bag.Find("#edit_wrap_long_words"));
     iw = LabelDefaultWidth(width, font == FontKind::Bitmap);
     // The game's text block: the first line's box, then one line step per further line.
-    const float padding = static_cast<float>(n.Num("line_padding", 0));
+    const float padding = detail::label_number(n.p, "line_padding", 0.f);
     ih = plain.empty() && !n.bag.Find("#edit_display_text")
              ? 0.f
              : std::max(0.f, FirstLineBox(scale, font, padding) +
@@ -188,16 +188,8 @@ void Evaluator::Intrinsic(LNode& n, float pw, float ph, const Dim& wd, float fil
 }
 
 float Evaluator::FontScale(const LNode& n) const {
-    float scale = static_cast<float>(n.Num("font_scale_factor", 1.0));
-    scale = std::isfinite(scale) ? std::clamp(scale, 0.f, 64.f) : 1.f;
-    const std::string size = n.Str("font_size", "normal");
-    if (size == "small")
-        scale *= 0.5f;
-    else if (size == "large")
-        scale *= 2.0f;
-    else if (size == "extra_large")
-        scale *= 4.0f;
-    return scale;
+    const auto factor = detail::label_number(n.p, "font_scale_factor", 1.f);
+    return std::clamp(factor, 0.f, 64.f) * font_size_multiplier(n.Str("font_size", "normal"));
 }
 
 FontKind Evaluator::LabelFont(const LNode& n) const {

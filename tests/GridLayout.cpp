@@ -44,7 +44,7 @@ int main() {
     const extent view{320, 180};
     value gridDocument;
     std::string gridError;
-    CHECK(value::Parse(R"({
+    CHECK(value::Parse(R"json({
         "namespace":"samples",
         "tile":{"type":"image","size":[11,7],"texture":"textures/probe"},
         "variable_tile@samples.tile":{"bindings":[{"binding_type":"collection","binding_collection_name":"cells",
@@ -59,6 +59,11 @@ int main() {
             "maximum_grid_items":5,"grid_item_template":"samples.tile","size":["default",17]},
         "horizontal":{"type":"grid","grid_rescaling_type":"horizontal","grid_fill_direction":"vertical",
             "maximum_grid_items":5,"grid_item_template":"samples.tile","size":[24,"default"]},
+        "shared_template_grid":{"type":"grid","collection_name":"cells","grid_rescaling_type":"horizontal",
+            "grid_item_template":"tile","factory":{"name":"rows","control_name":"samples.tile"},
+            "bindings":[{"binding_name":"#row_count","binding_name_override":"#collection_length"},
+                        {"binding_name":"(#row_count - 1)","binding_name_override":"#maximum_grid_items"}]},
+        "shared_template_page":{"type":"screen","controls":[{"grid@samples.shared_template_grid":{}}]},
         "fixed_page":{"type":"screen","controls":[{"grid@samples.fixed":{}}]},
         "empty_page":{"type":"screen","controls":[{"grid@samples.empty":{}}]},
         "vertical_page":{"type":"screen","controls":[{"grid@samples.vertical":{}}]},
@@ -73,7 +78,7 @@ int main() {
             "collection_name":"cells","grid_fill_direction":"vertical","size":["default","100%"]}}]},
         "pitch_page":{"type":"screen","property_bag":{"#caption":"Sample tile"},"controls":[{"grid@samples.fit":{
             "collection_name":"cells","grid_item_template":"samples.variable_tile"}}]}
-    })",
+    })json",
                        gridDocument, gridError));
     auto fixed = ctx.create_document(gridDocument, "samples.fixed_page");
     const auto tiles = [](const frame& frame) {
@@ -87,6 +92,13 @@ int main() {
         return positions;
     };
     CHECK(tiles(fixed.layout(view)).size() == 4);
+    auto shared = ctx.create_document(gridDocument, "samples.shared_template_page");
+    shared.set_collection("cells", std::vector<bindings>(3));
+    shared.set("#row_count", value(3));
+    const auto& sharedFrame = shared.layout(view);
+    CHECK(tiles(sharedFrame).size() == 2);
+    CHECK(find(sharedFrame, "tile", 0).collection == "cells");
+    CHECK(find(sharedFrame, "tile", 1).collection == "cells");
     const auto setDimensions = [&](int columns, int rows) {
         auto pair = value::MakeArray();
         pair.As<value::Array>() = {value(columns), value(rows)};

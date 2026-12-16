@@ -1,5 +1,6 @@
 #include "jsonui/detail/UiExpr.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cctype>
 #include <cerrno>
@@ -7,8 +8,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <locale>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <unordered_map>
 
 namespace jsonui::engine {
@@ -576,6 +579,29 @@ std::shared_ptr<const Program> cached(std::string_view text) {
     cache.emplace(std::string(text), program);
     return program;
 }
+
+std::to_chars_result WriteScientificFloat(char* first, char* last, float number) {
+#if defined(__APPLE__) && ((defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&                        \
+                            __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 130300) ||                       \
+                           (defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) &&                       \
+                            __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 160300) ||                      \
+                           (defined(__ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__) &&                           \
+                            __ENVIRONMENT_TV_OS_VERSION_MIN_REQUIRED__ < 160300) ||                          \
+                           (defined(__ENVIRONMENT_WATCH_OS_VERSION_MIN_REQUIRED__) &&                        \
+                            __ENVIRONMENT_WATCH_OS_VERSION_MIN_REQUIRED__ < 90300))
+    // Keep enough significant digits to round-trip a float on older Apple runtimes.
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream.precision(std::numeric_limits<float>::max_digits10 - 1);
+    stream << std::scientific << number;
+    const auto text = stream.str();
+    if (!stream || text.size() > static_cast<size_t>(last - first))
+        return {last, std::errc::value_too_large};
+    return {std::copy(text.begin(), text.end(), first), {}};
+#else
+    return std::to_chars(first, last, number, std::chars_format::scientific);
+#endif
+}
 }
 
 std::string ExpressionNumberLiteral(const json::Value& value) {
@@ -597,8 +623,7 @@ std::string ExpressionNumberLiteral(const json::Value& value) {
     }
     // A leading dot bypasses the client's integer-prefix parser for substituted float operands.
     char buffer[48];
-    const auto result =
-        std::to_chars(buffer, buffer + sizeof(buffer), std::abs(number), std::chars_format::scientific);
+    const auto result = WriteScientificFloat(buffer, buffer + sizeof(buffer), std::abs(number));
     if (result.ec != std::errc{})
         return "null";
     const std::string_view repr(buffer, static_cast<size_t>(result.ptr - buffer));

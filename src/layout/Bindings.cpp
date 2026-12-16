@@ -169,7 +169,7 @@ void Evaluator::WrapFinal(LNode& n) {
         return;
     // Like the game, keep only the lines whose step fits the label's height and end the last kept
     // line with an ellipsis: drop its last letter, then more until the three dots fit the width.
-    const float padding = static_cast<float>(n.Num("line_padding", 0));
+    const float padding = detail::label_number(n.p, "line_padding", 0.f);
     const float step = LineStep(scale, font, padding), box = FirstLineBox(scale, font, padding);
     std::size_t count = 1;
     while (count < n.lines.size() && step * static_cast<float>(count) + std::min(step, box) <= n.h)
@@ -755,7 +755,7 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
                                       v.StringOrEmpty().starts_with('#');
         const bool buttonMappings = key == "button_mappings";
         const bool dynamic = (!literalClipEvent && Dynamic(v)) || buttonMappings;
-        if (dynamicOnly && !dynamic)
+        if (dynamicOnly && !dynamic && key != "font_type")
             continue;
         auto resolved = dynamic ? ResolveValue(n, v, vars) : v;
         if (buttonMappings && resolved.IsArray())
@@ -832,6 +832,19 @@ void Evaluator::ResolveProps(LNode& n, const Vars* vars, bool dynamicOnly) {
         }
         if (BagOverridesProperty(prop))
             n.p.Set(prop, value);
+    }
+
+    // Expose the font chosen by the native host to both layout and its scene renderer.
+    if (n.IsLabel() && services.resolveFont && !services.fonts) {
+        const auto* backup = n.Get("backup_font_type");
+        if (backup && backup->IsString() && !backup->StringOrEmpty().empty()) {
+            const auto primary = FindFontKind(n.Str("font_type"));
+            if (!primary || services.resolveFont(*primary) != *primary) {
+                const auto fallback = FindFontKind(backup->StringOrEmpty());
+                if (fallback && services.resolveFont(*fallback) == *fallback)
+                    n.p.Set("font_type", *backup);
+            }
+        }
     }
 }
 
