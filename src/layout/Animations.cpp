@@ -248,7 +248,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                                                : json::Value();
         inlineDef = {};
         if (vars)
-            def = Substitute(def, FlattenVars(vars));
+            def = SubstituteVars(def, vars);
         if (!def.IsObject())
             break;
         Step s;
@@ -302,6 +302,13 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             host->now - (n && artworkDepth == 0 ? std::max(0.0, n->initialAnimationAge) : 0.0);
         rec.definitionSignature = signature;
     }
+    {
+        static const char* debugKey = std::getenv("JSONUI_DEBUG_ANIM");
+        if (debugKey && key.find(debugKey) != std::string::npos)
+            std::fprintf(stderr, "anim %s now=%g start=%g act=%g step=%zu started=%d fin=%d seen=%llu epoch=%llu\n",
+                         key.c_str(), host->now, rec.start, rec.activation, rec.step, rec.started, rec.finished,
+                         (unsigned long long)rec.seen, (unsigned long long)host->epoch);
+    }
     rec.seen = host->epoch;
     rec.needsPresentation = std::ranges::any_of(chain, &Step::waitForSprite);
     if (n)
@@ -312,8 +319,19 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
             return 0;
         host->observedEvents.insert(name);
         const auto it = host->eventSerials.find(name);
-        return it == host->eventSerials.end() ? 0 : it->second;
+        const uint64_t serial = it == host->eventSerials.end() ? 0 : it->second;
+        if (animTrace && std::ranges::find(animTrace->events, name, &std::pair<std::string, uint64_t>::first) ==
+                             animTrace->events.end())
+            animTrace->events.emplace_back(name, serial);
+        return serial;
     };
+    // Settled-track detection: whatever this run sets `animating` for is still moving.
+    const bool animatingBefore = std::exchange(host->animating, false);
+    struct AnimatingRestore {
+        AnimHost& host;
+        bool before;
+        ~AnimatingRestore() { host.animating = host.animating || before; }
+    } animatingRestore{*host, animatingBefore};
     auto str = [](const json::Value& v, const char* field) {
         const auto* x = v.Find(field);
         return x ? x->StringOr("") : std::string();
@@ -735,6 +753,51 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
     }
     for (const auto& [prop, value] : rec.written)
         out.insert_or_assign(prop, value);
+    if (animTrace) {
+        animTrace->hasRec = true;
+        // Finished, or not started because a play event has not come: the output stays as it is
+        // until an event or the record changes. A step waiting to be presented depends on the host.
+        const bool waitingForPresentation =
+            !rec.finished && !rec.started && rec.step < chain.size() && chain[rec.step].waitForSprite &&
+            !rec.presentedAt;
+        animTrace->settled = !host->animating && (rec.finished || (!rec.started && !waitingForPresentation));
+    }
+}
+
+json::Value Evaluator::SubstituteVars(const json::Value& value, const Vars* vars) const {
+    // Look each variable up through the layers (recording the read) instead of flattening the
+    // whole scope, which would make the control depend on every variable in it.
+    return Substitute(value, [&](const std::string& name) { return FindVar(vars, name); });
+}
+
+void Evaluator::RunTracked(const std::string& ref, const std::string& ns, const std::string& key, LNode* n,
+                           std::unordered_map<std::string, json::Value>& out, const Vars* vars,
+                           const json::Value* inlineHead) {
+    if (!memoize) {
+        RunAnimation(ref, ns, key, n, out, vars, inlineHead);
+        return;
+    }
+    AnimTrace trace;
+    AnimTrace* const outer = std::exchange(animTrace, &trace);
+    RunAnimation(ref, ns, key, n, out, vars, inlineHead);
+    animTrace = outer;
+    const AnimHost* host = services.anim;
+    if (!trace.hasRec) {
+        // No definition (constant), or no record because the track table is full (it may get one).
+        if (host && host->recs.size() >= 16384)
+            Volatile("animation track table full");
+        return;
+    }
+    if (!trace.settled) {
+        Volatile("animation running");
+        return;
+    }
+    const auto& rec = host->recs.at(key);
+    EvalRead read{.kind = EvalRead::Kind::Animation, .found = rec.finished, .index = rec.started ? 1 : 0, .a = key};
+    read.serials = {rec.playSerial, rec.resetSerial, rec.headPlaySerial, rec.step};
+    read.epoch = host->nextEventSerial;
+    read.events = std::move(trace.events);
+    Record(std::move(read));
 }
 
 void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars) {
@@ -750,7 +813,7 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
             return isTrack(n.Get(name));
         }))
         return;
-    Volatile(); // animated: its properties change with time
+    // Animated controls are reused once every track has settled (RunTracked records each one).
     if (artworkDepth > 0) {
         n.hasArtworkAnimation = true;
         if (!artworkAnimationActive)
@@ -764,10 +827,10 @@ void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const 
         std::unordered_map<std::string, json::Value> changes;
         if (v.IsString() && v.StringOrEmpty().starts_with('@') && seen.insert(v.StringOrEmpty()).second) {
             key = instanceKey + "|" + v.StringOrEmpty();
-            RunAnimation(v.StringOrEmpty(), n.src->ns, key, &n, changes, vars);
+            RunTracked(v.StringOrEmpty(), n.src->ns, key, &n, changes, vars);
         } else if (v.IsObject() && v.Find("anim_type")) {
             key = instanceKey + "|inline:" + slot;
-            RunAnimation("", n.src->ns, key, &n, changes, vars, &v);
+            RunTracked("", n.src->ns, key, &n, changes, vars, &v);
         }
         if (key.empty())
             return;

@@ -76,9 +76,12 @@ void Evaluator::SizeSpecs(LNode& n, Dim& w, Dim& h) const {
         if (h.empty())
             h.push_back(intrinsic ? def : hundred);
 
+        // A stack panel without a size takes "default" along its axis: the parent's extent, or its
+        // children laid end to end when the parent's extent is unknown (inside a "100%c" parent);
+        // see Measure. Always using the children's sum collapsed scrollbars (bar_and_track).
         if (n.type == "stack_panel" && !size) {
             Dim& main = StackVertical(n) ? h : w;
-            main = {Term{Term::PctChildren, 100, 1}};
+            main = {def};
         }
     }
 }

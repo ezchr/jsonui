@@ -18,7 +18,8 @@
 namespace jsonui::engine::layout {
 void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, float sibW, float sibH,
                         bool viewport) {
-    const std::array<float, 7> inputs{pw, ph, fillW, fillH, sibW, sibH, viewport ? 1.0f : 0.0f};
+    const std::array<float, 8> inputs{pw, ph, fillW, fillH, sibW, sibH, viewport ? 1.0f : 0.0f,
+                                      float((parentWFromChildren ? 1 : 0) | (parentHFromChildren ? 2 : 0))};
     if (n.measured && std::equal(inputs.begin(), inputs.end(), n.measureInputs.begin(), [](float a, float b) {
             return a == b || (std::isnan(a) && std::isnan(b));
         }))
@@ -34,8 +35,13 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     // axis, that would be circular (and collapse to zero): the stack then takes its children laid end to end.
     // common.scroll_bar_and_track sizes the scrollbar column this way ("100%c" around a "default" stack).
     const bool stackVertical = isStack && StackVertical(n);
-    const bool contentW = fitted || (isStack && !stackVertical && !Known(pw));
-    const bool contentH = fitted || (isStack && stackVertical && !Known(ph));
+    // A stack panel with no size at all (implicit "default") also takes its children's sum inside a
+    // parent whose extent comes from its children, where the parent's size would be circular.
+    const bool implicitSize = isStack && !n.Get("size");
+    const bool contentW =
+        fitted || (isStack && !stackVertical && (!Known(pw) || (implicitSize && parentWFromChildren)));
+    const bool contentH =
+        fitted || (isStack && stackVertical && (!Known(ph) || (implicitSize && parentHFromChildren)));
 
     Dim wd, hd;
     SizeSpecs(n, wd, hd);
@@ -100,6 +106,18 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
             live.push_back(k.get());
 
     const bool vertical = isStack && StackVertical(n);
+    // Children measured from here on see whether this control's extent comes from them.
+    struct DerivedScope {
+        bool& w;
+        bool& h;
+        const bool oldW, oldH;
+        ~DerivedScope() {
+            w = oldW;
+            h = oldH;
+        }
+    } derived{parentWFromChildren, parentHFromChildren, parentWFromChildren, parentHFromChildren};
+    parentWFromChildren = needsChildrenW || contentW;
+    parentHFromChildren = needsChildrenH || contentH;
     MeasureChildren(n, live, w, h, isStack, vertical, isGrid);
 
     float sumW = 0, sumH = 0, maxW = 0, maxH = 0;

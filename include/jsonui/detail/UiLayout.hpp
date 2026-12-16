@@ -259,7 +259,12 @@ struct EvalRead {
         Override,
         Alpha,
         Destroyed,
-        Radio // the host's selected index of radio group `a`
+        Radio,     // the host's selected index of radio group `a`
+        Animation, // a settled animation track `a`: its record state and the events it consults
+        Cycler,    // the host's page of cycler `a`
+        Wheel,     // the host's selected slice of selection wheel `a`
+        Artwork,   // whether widget artwork `a` is being presented (AnimHost::activeWidgetArtwork)
+        BindingRec // a binding fell back to its record's previous value: record `a`'s value then
     };
     Kind kind = Kind::Global;
     bool found = false;
@@ -269,6 +274,12 @@ struct EvalRead {
     std::optional<float> number;
     std::optional<Vars> vars;
     std::vector<FactoryItem> items;
+    // Animation: record state (playSerial, resetSerial, headPlaySerial, step) and, in `events`,
+    // every event name the track consulted with the serial it had. `epoch` is the host's event
+    // counter when recorded: while no event fired since, the per-event check is skipped.
+    std::array<std::uint64_t, 4> serials{};
+    std::uint64_t epoch = 0;
+    std::vector<std::pair<std::string, std::uint64_t>> events;
 };
 
 // Bookkeeping for incremental evaluation; only present when an EvaluationCache is in use.
@@ -276,23 +287,38 @@ struct NodeMemo {
     std::vector<EvalRead> reads;                                          // made by this control itself
     std::vector<std::pair<std::string, std::optional<json::Value>>> vars; // $variables read in the subtree
     std::vector<AnimHost::BindingRec*> bindingRecs;                       // binding records it owns
-    // A view binding reads a control in the parent's name scope (resolve_sibling_scope). Such a
-    // control is only reused together with its parent's subtree, never re-parented on its own.
-    bool siblingView = false;
+    // How far above this control its subtree reads other controls (view bindings, factories that
+    // insert into the parent): 1 reaches into the parent's subtree (resolve_sibling_scope),
+    // kEscapeRoot anywhere in the tree. Such a control is reused only together with the ancestor
+    // it reaches, never re-parented on its own.
+    static constexpr std::uint8_t kEscapeRoot = 255;
+    std::uint8_t escape = 0;
+    // Names other controls were looked up by in the subtree (view bindings): a subtree is not
+    // reused when a control of such a name was newly built before it in the same evaluation.
+    std::vector<std::string> viewNames;
+    // The subtree searched the whole tree for a control (view binding without sibling scope):
+    // besides `viewNames`, its result can change only when host factories or collections
+    // reorder existing controls, which then makes it depend on the whole tree.
+    bool treeLookup = false;
     // Radio toggles number themselves in build order per group: the group counters this subtree
     // started from (first toggle of each group) and left behind (after its last toggle).
     std::vector<std::pair<std::string, int>> radioIn, radioOut;
     // Instantiate arguments that shape the result besides the reads.
     const Node* node = nullptr;
     std::shared_ptr<const json::Value> inheritedBag;
+    // Factory creation properties: inherited from above, and the ones given to this control.
+    std::shared_ptr<const Vars> inheritedCreation;
+    std::optional<Vars> creationProperties;
     std::string runtimeName;
     double age = 0;
     float inheritedAlpha = 1;
     int parentLayer = 0;
     bool parentEnabled = true, parentVisible = true, artwork = false, hasRuntimeName = false;
+    bool artworkActive = true; // widget artwork tracks run in this subtree (presented artwork)
     // State right after instantiation; layout and widget visuals change these afterwards.
     bool visible = true, paint = true;
     bool reusable = true;        // false when it depends on animation, other controls or time
+    const char* volatileReason = nullptr; // why `reusable` is false (diagnostics)
     bool animationOwner = false; // visible when built, so it registered as an animation owner
     // Own contributions to the inherited alpha and layer, so a reused subtree follows a parent fade.
     float ownAlpha = 1;
@@ -306,6 +332,8 @@ struct NodeMemo {
 
 struct LNode {
     const Node* src = nullptr;
+    // Unique per instantiation: a reused control keeps it, a rebuilt one gets a new one.
+    std::uint64_t stamp = 0;
     std::shared_ptr<const Node> ownedSource;
     std::unique_ptr<NodeMemo> memo;
     std::string type;
@@ -359,7 +387,7 @@ struct LNode {
     std::vector<std::unique_ptr<LNode>> kids;
 
     bool measured = false;
-    std::array<float, 7> measureInputs{};
+    std::array<float, 8> measureInputs{};
     bool dependsW = false, dependsH = false;
     bool fromFactory = false;
     bool needSibW = false, needSibH = false;
@@ -413,8 +441,14 @@ class EvaluationCache {
         return tree_.get();
     }
 
-    // Statistics of the last evaluation.
+    // Statistics of the last evaluation: controls moved over from the previous tree, and controls
+    // instantiated anew (rebuilt). An idle screen should rebuild close to none.
     std::size_t reusedControls = 0;
+    std::size_t rebuiltControls = 0;
+    // When set, the reasons that kept controls from being reused in the last evaluation, with
+    // how many controls each one made volatile.
+    bool collectVolatileReasons = false;
+    std::vector<std::pair<std::string, std::size_t>> volatileReasons;
     // Keep replaced trees (and with them the keys AnimHost::liveInstances views) until
     // ReleaseRetired(), for hosts that compare live sets across evaluations.
     bool retainRetired = false;
@@ -434,6 +468,13 @@ class EvaluationCache {
     float guiScale_ = 0;
     std::string rootKey_;
 };
+
+// A fingerprint of everything a scene emitter reads from an evaluated tree: which controls were
+// built (stamps), their placement, alpha, flags, text and wrapped lines. Invisible subtrees and
+// subtrees that are fully transparent (alpha and descendant alpha 0) are left out, as emitters
+// skip them. Equal digests of trees evaluated from the same compiled root mean the emitted scene
+// is unchanged, so a host can keep last frame's draw data.
+std::uint64_t LayoutDigest(const LNode& root);
 
 // Incremental form of EvaluateTree: the result is owned by `cache` and stays valid until the next
 // call with the same cache. Call cache.Reset() whenever the compiled tree is rebuilt.

@@ -29,15 +29,23 @@ std::string Evaluator::ControlName(std::string control) {
     return control.substr(first, last - first + 1);
 }
 
-const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly) const {
+const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly,
+                                    const NameScope** anchor) const {
     if (!activeScope || name.empty())
         return nullptr;
     if (!siblingOnly && ancestorOnly) {
         for (const NameScope* scope = activeScope; scope; scope = scope->parent)
-            if (scope->owner->id == name)
+            if (scope->owner->id == name) {
+                if (anchor)
+                    *anchor = scope;
                 return scope->owner;
+            }
         return nullptr;
     }
+    // No control of this id has been built or adopted in this evaluation: the search below can
+    // only fail (it walks built controls only).
+    if (!idHashes.contains(detail::fast_string_hash{}(name)))
+        return nullptr;
     const auto* root = activeScope;
     if (siblingOnly) {
         root = root->parent;
@@ -48,30 +56,44 @@ const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, b
     if (!root)
         return nullptr;
 
-    std::unordered_map<const LNode*, const NameScope*> activeChildren;
-    for (auto* scope = activeScope; scope != root; scope = scope->parent)
-        activeChildren.emplace(scope->parent->owner, scope);
-
+    // The searching control's ancestry, as (owner, child scope) pairs: a short chain, searched
+    // linearly. Scratch storage is reused across lookups (view bindings run this per control).
     struct Candidate {
         const LNode* node;
         const NameScope* scope;
+        const NameScope* anchor; // deepest scope of the searching control's ancestry above `node`
     };
-
-    std::vector<Candidate> queue{{root->owner, root}};
+    thread_local std::vector<std::pair<const LNode*, const NameScope*>> chainScratch;
+    thread_local std::vector<Candidate> queueScratch;
+    auto& activeChain = chainScratch;
+    activeChain.clear();
+    for (auto* scope = activeScope; scope != root; scope = scope->parent)
+        activeChain.emplace_back(scope->parent->owner, scope);
+    const auto activeChild = [&](const LNode* owner) -> const NameScope* {
+        for (const auto& [o, scope] : activeChain)
+            if (o == owner)
+                return scope;
+        return nullptr;
+    };
+    auto& queue = queueScratch;
+    queue.clear();
+    queue.push_back({root->owner, root, root});
     for (std::size_t i = 0; i < queue.size(); ++i) {
-        const auto [node, scope] = queue[i];
-        if (node->id == name)
+        const auto [node, scope, nodeAnchor] = queue[i];
+        if (node->id == name) {
+            if (anchor)
+                *anchor = nodeAnchor;
             return node;
+        }
 
         const auto firstChild = queue.size();
-        const auto active = activeChildren.find(node);
-        const auto* childScope = active == activeChildren.end() ? nullptr : active->second;
+        const auto* childScope = activeChild(node);
         bool queuedActive = false;
         const auto append = [&](const LNode* child) {
             if (!child)
                 return;
             const bool isActive = childScope && childScope->owner == child;
-            queue.push_back({child, isActive ? childScope : nullptr});
+            queue.push_back({child, isActive ? childScope : nullptr, isActive ? childScope : nodeAnchor});
             queuedActive |= isActive;
         };
         if (scope && !scope->pendingChildren.empty()) {
@@ -135,14 +157,35 @@ const LNode* Evaluator::FindViewSource(const LNode& node, const json::Value& bin
         return value && ResolveValue(node, *value, vars).BoolOr(false);
     };
     const bool sibling = flag("resolve_sibling_scope");
-    const auto* found = FindControl(name, sibling, flag("resolve_ancestor_scope"));
-    // Reading another control (or failing to find one) depends on the tree around this control.
-    // A sibling-scope source lies within the parent's subtree; anything else is not reusable.
-    if (found != &node) {
-        if (sibling)
-            SiblingView();
-        else
-            Volatile();
+    const NameScope* anchor = nullptr;
+    const auto* found = FindControl(name, sibling, flag("resolve_ancestor_scope"), &anchor);
+    // Reading another control (or failing to find one) depends on the tree around this control:
+    // on the subtree of the closest ancestor that also contains the source (the anchor), and on
+    // no control of that name being built before this one where there was none.
+    if (found != &node && memoize && recording && recording->memo) {
+        auto& memo = *recording->memo;
+        if (std::ranges::find(memo.viewNames, name) == memo.viewNames.end())
+            memo.viewNames.push_back(name);
+        const bool ancestor = !sibling && flag("resolve_ancestor_scope");
+        if (!sibling && !ancestor)
+            memo.treeLookup = true;
+        if (!found) {
+            // A sibling-scope search covers the parent's subtree; a whole-tree search is guarded by
+            // `viewNames` and `treeLookup`; an ancestor search depends on every ancestor's id.
+            if (sibling)
+                memo.escape = std::max<std::uint8_t>(memo.escape, 1);
+            else if (ancestor)
+                TreeView();
+        } else {
+            std::size_t up = 0;
+            const NameScope* scope = activeScope;
+            for (; scope && scope != anchor; scope = scope->parent)
+                ++up;
+            if (!scope || up >= NodeMemo::kEscapeRoot)
+                TreeView();
+            else
+                memo.escape = std::max(memo.escape, static_cast<std::uint8_t>(sibling ? std::max<std::size_t>(up, 1) : up));
+        }
     }
     return found;
 }
@@ -301,7 +344,7 @@ const json::Value* Evaluator::FindVar(const Vars* vars, const std::string& name)
 }
 
 Vars Evaluator::FlattenVars(const Vars* vars) const {
-    Volatile(); // whole-map substitution: individual reads are not tracked
+    Volatile("flattened variables"); // whole-map substitution: individual reads are not tracked
     std::vector<const Vars*> layers;
     for (; vars;) {
         layers.push_back(vars);
@@ -445,8 +488,9 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 if (target && target->IsString() && target->StringOrEmpty().starts_with('#'))
                     n.gatedBindingTargets.push_back(target->StringOrEmpty());
             }
-            if (condition == "visibility_changed")
-                Volatile();
+            // visibility_changed reads the host only on the frame the control's visibility flips;
+            // the flip comes from its own recorded reads or its parent's visibility (both rebuild
+            // it), and adoption keeps the binding record's visibility history as a rebuild would.
             if (gated)
                 hasGated = true;
             if (gated != (pass == 1))
@@ -465,6 +509,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 }
             }
             AnimHost::BindingRec* rec = nullptr;
+            const std::string* recKey = nullptr;
             if (services.anim && type != "collection_details") {
                 auto& state = services.anim->bindingRecs;
                 std::string key;
@@ -481,6 +526,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     state.size() < 131072 ? state.try_emplace(std::move(key)).first : state.find(key);
                 if (entry != state.end()) {
                     rec = &entry->second;
+                    recKey = &entry->first;
                     if (n.memo)
                         n.memo->bindingRecs.push_back(rec);
                     rec->ownerKey = n.instanceKey;
@@ -506,6 +552,12 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     ApplyOffsetBinding(n, target, vars);
             };
             const auto missing = [&](const std::string& target) {
+                // The result now depends on what the record holds from earlier evaluations.
+                if (rec && recKey && memoize)
+                    Record({.kind = EvalRead::Kind::BindingRec,
+                            .found = rec->hasValue,
+                            .a = *recKey,
+                            .value = rec->hasValue ? rec->value : json::Value()});
                 if (rec) {
                     rec->delivered = false;
                     if (rec->hasValue)

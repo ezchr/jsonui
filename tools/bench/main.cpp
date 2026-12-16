@@ -8,8 +8,16 @@
 //   steady   a layout with nothing changed
 //   dirty    a layout after a global binding changed (what a HUD does every tick)
 //   anim     an update(1/60) plus layout, i.e. one animated frame
+//   settled  update(1/60) plus layout once the screen's animations have run (an idle open screen)
 //   raster   a CPU raster of the frame
+// and the controls rebuilt per frame in the dirty and settled phases (the rest are reused).
+//
+// --ui DIR (repeatable, highest priority first) loads ui/ directories instead of --pack, e.g. a
+// server pack's ui/ and then vanilla's. --bindings/--collections FILE give named bindings and
+// collections deterministic values; --form TITLE N feeds a long server form with N buttons.
 #include <jsonui/jsonui.hpp>
+
+#include "../common/scenario.hpp"
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -126,7 +134,8 @@ std::vector<double> repeat(int frames, const std::function<void(int)>& work) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::filesystem::path> packs, extra;
+    std::vector<std::filesystem::path> packs, extra, uiDirs;
+    jsonui_tools::scenario data;
     std::vector<std::string> screens;
     int frames = 120;
     float width = 427, height = 240, scale = 2;
@@ -136,7 +145,16 @@ int main(int argc, char** argv) {
         const std::string_view arg(argv[i]);
         if (arg == "--pack" && i + 1 < argc)
             packs.emplace_back(argv[++i]);
-        else if (arg == "--assets" && i + 1 < argc)
+        else if (arg == "--ui" && i + 1 < argc)
+            uiDirs.emplace_back(argv[++i]);
+        else if (arg == "--bindings" && i + 1 < argc)
+            data.bindings = jsonui_tools::read_lines(argv[++i]);
+        else if (arg == "--collections" && i + 1 < argc)
+            data.collections = jsonui_tools::read_lines(argv[++i]);
+        else if (arg == "--form" && i + 2 < argc) {
+            data.form_title = argv[++i];
+            data.form_buttons = std::atoi(argv[++i]);
+        } else if (arg == "--assets" && i + 1 < argc)
             extra.emplace_back(argv[++i]);
         else if (arg == "--frames" && i + 1 < argc)
             frames = std::max(1, std::atoi(argv[++i]));
@@ -162,7 +180,7 @@ int main(int argc, char** argv) {
         } else
             screens.emplace_back(arg);
     }
-    if (packs.empty() || screens.empty()) {
+    if ((packs.empty() && uiDirs.empty()) || screens.empty()) {
         std::fputs("usage: jsonui-bench --pack DIR [--assets DIR] [--frames N] [--size W H] [--scale N]\n"
                    "                    [--no-raster] [--list FILE] screen...\n",
                    stderr);
@@ -171,14 +189,17 @@ int main(int argc, char** argv) {
 
     jsonui::context ctx;
     double load = time_ms([&] {
-        ctx.load_packs(packs);
+        if (!uiDirs.empty())
+            ctx.load_ui_directories(uiDirs);
+        else
+            ctx.load_packs(packs);
     });
     auto roots = extra;
     roots.insert(roots.end(), packs.begin(), packs.end());
     ctx.set_asset_roots(roots);
     std::printf("load %.1f ms\n", load);
-    std::printf("%-48s %7s %8s %8s %8s %8s %8s %8s %9s\n", "screen", "nodes", "create", "first", "steady",
-                "dirty", "anim", "raster", "allocs");
+    std::printf("%-48s %7s %8s %8s %8s %8s %8s %8s %8s %9s %9s %9s\n", "screen", "nodes", "create", "first",
+                "steady", "dirty", "anim", "settled", "raster", "allocs", "rb/dirty", "rb/settl");
 
     jsonui::renderer painter(ctx.resources(), ctx.fonts());
     jsonui::hud_state hud;
@@ -190,7 +211,7 @@ int main(int argc, char** argv) {
     options.hud = &hud;
     const jsonui::extent viewport{width, height};
 
-    double totals[6]{};
+    double totals[7]{};
     for (const auto& name : screens) {
         std::optional<jsonui::screen> screen;
         double create = 0;
@@ -203,6 +224,7 @@ int main(int argc, char** argv) {
             continue;
         }
         screen->set_gui_scale(scale);
+        data.apply(*screen, 0);
         screen->fire("screen.entrance");
         const jsonui::frame* frame = nullptr;
         const double first = time_ms([&] {
@@ -212,6 +234,14 @@ int main(int argc, char** argv) {
             frame = &screen->layout(viewport);
         }));
         std::uint64_t trail = digest(*frame);
+        double rebuiltDirty = 0, rebuiltSettled = 0;
+        const auto rebuilt = [&]() -> double {
+#ifdef JSONUI_HAS_EVALUATION_STATS
+            return static_cast<double>(screen->last_evaluation().rebuilt);
+#else
+            return 0;
+#endif
+        };
         const auto dirty = median(repeat(frames, [&](int i) {
             screen->set("#bench_tick", jsonui::value(static_cast<long long>(i)));
             // Deterministically flip a few real bindings: booleans, numbers and text in turn.
@@ -230,9 +260,11 @@ int main(int argc, char** argv) {
                 }
             }
             frame = &screen->layout(viewport);
+            rebuiltDirty += rebuilt();
             if (hashes)
                 trail = trail * 31 + digest(*frame);
         }));
+        rebuiltDirty /= frames;
         const auto before = g_allocations.load();
         screen->set("#bench_tick", jsonui::value(-1LL));
         profile_allocations(true);
@@ -245,6 +277,17 @@ int main(int argc, char** argv) {
             if (hashes)
                 trail = trail * 31 + digest(*frame);
         }));
+        // Let every finite animation finish (entrance fades, hover fades), then measure idle frames.
+        for (int i = 0; i < 300; ++i) {
+            screen->update(1.f / 60.f);
+            screen->layout(viewport);
+        }
+        const auto settled = median(repeat(frames, [&](int) {
+            screen->update(1.f / 60.f);
+            frame = &screen->layout(viewport);
+            rebuiltSettled += rebuilt();
+        }));
+        rebuiltSettled /= frames;
         if (hashes) {
             // Resizing changes every measurement input; then back to the original size.
             for (const jsonui::extent size : {jsonui::extent{width + 73, height + 41}, viewport}) {
@@ -265,15 +308,15 @@ int main(int argc, char** argv) {
                 painter.render_into(target, *frame, options);
             }));
         }
-        const double row[6]{create, first, steady, dirty, anim, paint};
-        for (int k = 0; k < 6; ++k)
+        const double row[7]{create, first, steady, dirty, anim, settled, paint};
+        for (int k = 0; k < 7; ++k)
             totals[k] += row[k];
-        std::printf("%-48s %7zu %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %9llu\n", name.c_str(),
-                    frame->controls.size(), create, first, steady, dirty, anim, paint,
-                    static_cast<unsigned long long>(allocations));
+        std::printf("%-48s %7zu %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %9llu %9.1f %9.1f\n", name.c_str(),
+                    frame->controls.size(), create, first, steady, dirty, anim, settled, paint,
+                    static_cast<unsigned long long>(allocations), rebuiltDirty, rebuiltSettled);
     }
-    std::printf("%-48s %7s %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", "TOTAL", "", totals[0], totals[1],
-                totals[2], totals[3], totals[4], totals[5]);
+    std::printf("%-48s %7s %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", "TOTAL", "", totals[0], totals[1],
+                totals[2], totals[3], totals[4], totals[5], totals[6]);
 #if defined(__linux__)
     if (const char* out = std::getenv("ALLOCPROF"))
         if (auto* dump = reinterpret_cast<void (*)(const char*)>(dlsym(RTLD_DEFAULT, "allocprof_dump")))

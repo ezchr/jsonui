@@ -136,7 +136,15 @@ struct VarScope {
     }
 };
 
-json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
+struct LookupScope {
+    const VarLookup& lookup;
+    const json::Value* Find(const std::string& name) const {
+        return lookup(name);
+    }
+};
+
+template <class Vs>
+json::Value SubstituteImpl(const json::Value& value, const Vs& vars,
                            std::unordered_set<std::string>* unresolved, int depth) {
     if (depth > 16 || value.IsLiteralString())
         return value;
@@ -161,7 +169,7 @@ json::Value SubstituteImpl(const json::Value& value, const VarScope& vars,
                         }
                     }
                     if (result.IsString())
-                        return json::Value::MakeLiteralString(std::move(result.As<std::string>()));
+                        return json::Value::MakeLiteralString(std::move(result.template As<std::string>()));
                     return result;
                 }
                 return SubstituteImpl(*found, vars, unresolved, depth + 1);
@@ -255,6 +263,10 @@ json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved) {
     const Scope scope(vars);
     return SubstituteImpl(value, VarScope{scope}, unresolved, 0);
+}
+
+json::Value Substitute(const json::Value& value, const VarLookup& lookup) {
+    return SubstituteImpl(value, LookupScope{lookup}, nullptr, 0);
 }
 
 namespace {

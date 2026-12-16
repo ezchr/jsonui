@@ -1345,7 +1345,8 @@ text_layout font_system::layout_metrics(std::string_view text, const text_style&
     if (const auto it = cache.find(key); it != cache.end())
         return it->second;
     auto result = layout_impl(text, style, false);
-    if (cache.size() >= 512)
+    // Large enough for a HUD and an open server form together (a too small cache thrashes).
+    if (cache.size() >= 8192)
         cache.erase(cache.begin());
     cache.emplace(std::move(key), result);
     return result;

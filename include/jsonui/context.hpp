@@ -17,6 +17,16 @@ using factory_item = engine::FactoryItem;
 using build_report = engine::BuildReport;
 using texture_sidecar = engine::TextureSidecar;
 
+#define JSONUI_HAS_EVALUATION_STATS 1
+// Incremental evaluation statistics of a screen's last layout.
+struct evaluation_stats {
+    std::size_t reused = 0;  // controls moved over unchanged from the previous layout
+    std::size_t rebuilt = 0; // controls instantiated anew
+    std::size_t passes = 0;  // evaluations in the layout (animation replays add passes)
+    // Filled while collection is enabled: why controls could not be reused, by count.
+    std::vector<std::pair<std::string, std::size_t>> volatile_reasons;
+};
+
 struct collection_row {
     std::string identity;
     bindings properties;
@@ -164,7 +174,9 @@ class screen {
     const frame& layout(extent viewport);
     const build_report& report() const;
     bool animating() const;
-    std::size_t evaluation_count() const;
+    const evaluation_stats& last_evaluation() const noexcept;
+    void collect_volatile_reasons(bool on);
+    size_t evaluation_count() const;
     std::size_t compilation_count() const;
 
   private:

@@ -5,6 +5,8 @@
 #include "jsonui/detail/layout/Evaluator.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace jsonui::engine::layout {
@@ -49,14 +51,23 @@ void Evaluator::Record(EvalRead read) const {
         recording->memo->reads.push_back(std::move(read));
 }
 
-void Evaluator::Volatile() const {
-    if (memoize && recording && recording->memo)
-        recording->memo->reusable = false;
+void Evaluator::Volatile(const char* reason) const {
+    if (memoize && recording && recording->memo) {
+        auto& memo = *recording->memo;
+        if (memo.reusable || !memo.volatileReason)
+            memo.volatileReason = reason;
+        memo.reusable = false;
+    }
 }
 
 void Evaluator::SiblingView() const {
     if (memoize && recording && recording->memo)
-        recording->memo->siblingView = true;
+        recording->memo->escape = std::max<std::uint8_t>(recording->memo->escape, 1);
+}
+
+void Evaluator::TreeView() const {
+    if (memoize && recording && recording->memo)
+        recording->memo->escape = NodeMemo::kEscapeRoot;
 }
 
 bool Evaluator::CollectionValue(const std::string& collection, int index, const std::string& binding,
@@ -135,6 +146,52 @@ bool Evaluator::Requery(const EvalRead& read) const {
         const bool found = selection && it != selection->end();
         return found == read.found && (!found || it->second == read.index);
     }
+    case Kind::Animation: {
+        const AnimHost* host = services.anim;
+        if (!host)
+            return false;
+        const auto rec = host->recs.find(read.a);
+        if (rec == host->recs.end())
+            return false;
+        const auto& r = rec->second;
+        if (r.finished != read.found || r.started != (read.index != 0) ||
+            read.serials != std::array<std::uint64_t, 4>{r.playSerial, r.resetSerial, r.headPlaySerial, r.step})
+            return false;
+        // No event fired since the read was made: nothing the track consults can have changed.
+        if (host->nextEventSerial == read.epoch)
+            return true;
+        return std::ranges::all_of(read.events, [&](const auto& event) {
+            const auto it = host->eventSerials.find(event.first);
+            return (it == host->eventSerials.end() ? 0 : it->second) == event.second;
+        });
+    }
+    case Kind::Cycler: {
+        const auto* pages = services.cyclerPages;
+        const auto it = pages ? pages->find(read.a) : decltype(pages->end()){};
+        const bool found = pages && it != pages->end();
+        return found == read.found && (!found || it->second == static_cast<std::size_t>(read.index));
+    }
+    case Kind::BindingRec: {
+        if (!services.anim)
+            return false;
+        const auto it = services.anim->bindingRecs.find(read.a);
+        if (it == services.anim->bindingRecs.end())
+            return !read.found;
+        const bool same = it->second.hasValue == read.found && (!read.found || it->second.value == read.value);
+        static const bool debugRec = std::getenv("JSONUI_DEBUG_REC") != nullptr;
+        if (!same && debugRec)
+            std::fprintf(stderr, "rec now has=%d %s / recorded has=%d %s\n", it->second.hasValue,
+                         it->second.value.Dump().c_str(), read.found, read.value.Dump().c_str());
+        return same;
+    }
+    case Kind::Artwork:
+        return (services.anim && services.anim->activeWidgetArtwork.contains(read.a)) == read.found;
+    case Kind::Wheel: {
+        const auto* wheels = services.wheelSelections;
+        const auto it = wheels ? wheels->find(read.a) : decltype(wheels->end()){};
+        const bool found = wheels && it != wheels->end();
+        return found == read.found && (!found || it->second == read.index);
+    }
     }
     return false;
 }
@@ -143,6 +200,10 @@ void Evaluator::MergeVarReads(NodeMemo& into, const NodeMemo& from) {
     for (const auto& read : from.vars)
         if (std::ranges::find(into.vars, read) == into.vars.end())
             into.vars.push_back(read);
+    for (const auto& name : from.viewNames)
+        if (std::ranges::find(into.viewNames, name) == into.viewNames.end())
+            into.viewNames.push_back(name);
+    into.treeLookup = into.treeLookup || from.treeLookup;
 }
 
 void Evaluator::Keep(NodeMemo& parent, NodeMemo& child) {
@@ -159,12 +220,14 @@ void Evaluator::Keep(NodeMemo& parent, NodeMemo& child) {
             parent.radioOut.emplace_back(group, end);
     }
     parent.reusable = parent.reusable && child.reusable;
+    parent.escape = std::max(parent.escape, ParentEscape(child.escape));
     child.buildRank = parent.nextRank++;
 }
 
 void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     previous.clear();
     previousRoot = &root;
+    structuralChange = false;
     if (!root || !root->memo)
         return;
     // Post-order: a control is stale when any of its own reads changed or any child is stale.
@@ -172,22 +235,50 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
         auto& memo = *n.memo;
         memo.adopted = false;
         memo.nextRank = 0;
-        bool stale = !memo.reusable || (memo.siblingView && &n == root.get());
+        // The root has no ancestor to be reused with, except for reads of the whole tree.
+        bool stale = !memo.reusable ||
+                     (&n == root.get() && memo.escape != 0 && memo.escape != NodeMemo::kEscapeRoot);
         for (auto& kid : n.kids)
             stale = (kid && kid->memo ? self(self, *kid) : true) || stale;
         if (!stale)
             stale = !std::ranges::all_of(memo.reads, [&](const EvalRead& read) {
-                return Requery(read);
+                if (Requery(read))
+                    return true;
+                if (read.kind == EvalRead::Kind::Factory || read.kind == EvalRead::Kind::CollectionSize ||
+                    read.kind == EvalRead::Kind::CollectionIdentity)
+                    structuralChange = true;
+                static const bool debug = std::getenv("JSONUI_DEBUG_STALE") != nullptr;
+                if (debug)
+                    std::fprintf(stderr, "stale read kind=%d a=%s b=%s at %s\n", static_cast<int>(read.kind),
+                                 read.a.c_str(), read.b.c_str(), n.instanceKey.c_str());
+                return false;
             });
         memo.stale = stale;
-        // A sibling-scope view dependency is valid only while the parent's subtree is unchanged.
-        if (stale)
-            for (auto& kid : n.kids)
-                if (kid && kid->memo && kid->memo->siblingView)
-                    kid->memo->stale = true;
         return stale;
     };
     visit(visit, *root);
+    // Top-down: a control that reads above itself is valid only while the ancestor it reaches is
+    // unchanged; an ancestor is stale when anything under it is, so a stale parent decides.
+    // When factories or collections changed, whole-tree lookups depend on the whole tree.
+    const auto escape = [&](const NodeMemo& memo) {
+        return memo.escape != 0 || (structuralChange && memo.treeLookup);
+    };
+    const auto escapes = [&](const auto& self, LNode& n, bool parentStale) -> void {
+        auto& memo = *n.memo;
+        if (parentStale && escape(memo)) {
+            static const bool debugEscape = std::getenv("JSONUI_DEBUG_ESCAPE") != nullptr;
+            if (debugEscape && !memo.stale)
+                std::fprintf(stderr, "escape-stale e=%d tree=%d %s\n", memo.escape, memo.treeLookup,
+                             n.instanceKey.c_str());
+            memo.stale = true;
+        }
+        if (!escape(memo) && !memo.stale)
+            return; // nothing below reads above this control
+        for (auto& kid : n.kids)
+            if (kid && kid->memo)
+                self(self, *kid, memo.stale);
+    };
+    escapes(escapes, *root, false);
     // Only controls that can be reused while their parent is rebuilt are ever looked up: the
     // children of stale controls. Everything under a reusable control moves along with it.
     const auto index = [&](const auto& self, LNode& n, LNode* parent, std::size_t at) -> void {
@@ -205,7 +296,8 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
 std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& node, const Vars* factoryVars,
                                            int parentLayer, float inheritedAlpha, bool parentEnabled,
                                            bool parentVisible, const char* runtimeName, bool artwork,
-                                           double age) {
+                                           double age, const std::shared_ptr<const Vars>& inheritedCreation,
+                                           const Vars* creationProperties) {
     const auto found = previous.find(key);
     if (found == previous.end())
         return nullptr;
@@ -216,10 +308,15 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
         return nullptr;
     auto [candidate, parent, index] = *entry;
     // When this control is rebuilt, its children can still be reused: make them findable.
+    static const bool debugReuse = std::getenv("JSONUI_DEBUG_REUSE") != nullptr;
+    const char* why = "";
     const auto rebuild = [&]() -> std::unique_ptr<LNode> {
+        if (debugReuse)
+            std::fprintf(stderr, "reject %s stale=%d %s\n", why, candidate->memo->stale, key.c_str());
         for (std::size_t i = 0; i < candidate->kids.size(); ++i)
             if (auto* kid = candidate->kids[i].get();
-                kid && kid->memo && !kid->memo->stale && !kid->memo->siblingView)
+                kid && kid->memo && !kid->memo->stale && kid->memo->escape == 0 &&
+                !(structuralChange && kid->memo->treeLookup))
                 previous[kid->instanceKey].push_back(PreviousNode{kid, candidate, i});
         return nullptr;
     };
@@ -229,12 +326,19 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
     // Do not adopt the child if the propagated properties changed in the meantime.
     if (memo.inheritedBag != inheritedBag &&
         (!memo.inheritedBag || !inheritedBag || *memo.inheritedBag != *inheritedBag))
-        return memo.stale ? nullptr : rebuild();
+        return memo.stale ? nullptr : (why = "inherited bag", rebuild());
+    // Factory creation properties are inputs like the property bag (factory items carry them).
+    if ((memo.inheritedCreation != inheritedCreation &&
+         (!memo.inheritedCreation || !inheritedCreation || *memo.inheritedCreation != *inheritedCreation)) ||
+        memo.creationProperties.has_value() != (creationProperties != nullptr) ||
+        (creationProperties && *memo.creationProperties != *creationProperties))
+        return memo.stale ? nullptr : (why = "creation properties", rebuild());
     if (memo.stale || memo.adopted || !memo.reusable || memo.node != &node ||
         memo.parentEnabled != parentEnabled || memo.parentVisible != parentVisible ||
-        memo.artwork != artwork || memo.age != age || memo.hasRuntimeName != (runtimeName != nullptr) ||
+        memo.artwork != artwork || memo.age != age || memo.artworkActive != artworkAnimationActive ||
+        memo.hasRuntimeName != (runtimeName != nullptr) ||
         (runtimeName && memo.runtimeName != runtimeName))
-        return memo.stale ? nullptr : rebuild();
+        return memo.stale ? nullptr : (why = "inputs", rebuild());
     // Every $variable the subtree read must resolve to the same value from the new parent scope.
     // (A value an inner layer shadowed can only make this stricter, never wrongly lenient.)
     const bool sameVars = std::ranges::all_of(memo.vars, [&](const auto& read) {
@@ -250,12 +354,17 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
         return now ? read.second && *now == *read.second : !read.second;
     });
     if (!sameVars)
-        return rebuild();
+        return why = "vars", rebuild();
+    // A view lookup inside saw only the controls built before it: a newly built control of a
+    // looked-up name could now be found instead.
+    for (const auto& name : memo.viewNames)
+        if (freshNames.contains(std::string_view(name)))
+            return why = "fresh view name", rebuild();
     // Radio toggles inside keep their indices only if every group counter starts where it did.
     for (const auto& [group, start] : memo.radioIn) {
         const auto it = radioIndices.find(group);
         if ((it != radioIndices.end() ? it->second : 0) != start)
-            return rebuild();
+            return why = "radio", rebuild();
     }
     std::unique_ptr<LNode>& slot = parent ? parent->kids[index] : *previousRoot;
     if (slot.get() != candidate)
@@ -292,9 +401,23 @@ void Evaluator::Adopt(LNode& root, NameScope* into) {
         memo.nextRank = 0;
         ++reused;
         if (host) {
-            // Reused controls are never animated, so they own no animation records and need no
-            // entry in evaluatedAnimationOwners.
             host->liveInstances.insert(detail::hashed_view(n.instanceKey, memo.keyHash));
+            // Settled animation tracks: their records stay current exactly as a rebuild running
+            // them would leave them (seen this epoch, ticked now, consulted events observed).
+            bool animated = false;
+            for (const auto& read : memo.reads) {
+                if (read.kind != EvalRead::Kind::Animation)
+                    continue;
+                animated = true;
+                if (const auto rec = host->recs.find(read.a); rec != host->recs.end()) {
+                    rec->second.seen = epoch;
+                    rec->second.lastTick = host->now;
+                }
+                for (const auto& event : read.events)
+                    host->observedEvents.insert(event.first);
+            }
+            if (animated)
+                host->evaluatedAnimationOwners.emplace(n.instanceKey);
             // Keep binding records alive and their visibility history exactly as a rebuild would.
             for (auto* rec : memo.bindingRecs)
                 if (rec->seen != epoch) {
@@ -325,6 +448,7 @@ void Evaluator::Adopt(LNode& root, NameScope* into) {
         }
         if (into)
             into->names.insert_or_assign(n.id, &n);
+        NoteId(n.id);
     };
     visit(visit, root);
     if (into)

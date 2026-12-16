@@ -188,4 +188,8 @@ std::shared_ptr<Node> SpecializeFactory(UiLibrary& library, const DeferredFactor
 
 json::Value Substitute(const json::Value& value, const Vars& vars,
                        std::unordered_set<std::string>* unresolved = nullptr);
+// Substitution that asks `lookup` for each variable it meets, so a caller can see (and record)
+// exactly which variables the value depends on.
+using VarLookup = std::function<const json::Value*(const std::string&)>;
+json::Value Substitute(const json::Value& value, const VarLookup& lookup);
 }

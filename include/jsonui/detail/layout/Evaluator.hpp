@@ -3,6 +3,8 @@
 #include "jsonui/detail/UiLayout.hpp"
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include "jsonui/detail/FastHash.hpp"
 
 namespace jsonui::engine::layout {
 class Dim;
@@ -45,10 +47,30 @@ class Evaluator {
         memoize = on;
     }
 
+    // Ends reuse: controls instantiated later (fitted grid items built while measuring) are built
+    // anew, like a full evaluation does; the binding records the previous tree points to may be
+    // gone by then.
+    void EndReuse() noexcept {
+        previous.clear();
+        previousRoot = nullptr;
+    }
+
     std::size_t reused = 0;
+    std::size_t built = 0; // controls instantiated anew (kept or dropped), not reused
+    size_t instantiated = 0;
+
+    // Hashes of the ids of every control created or adopted in this evaluation (never removed):
+    // a strict superset of the ids a tree lookup can find, so an absent hash skips the search.
+    struct IdentityHash {
+        std::size_t operator()(std::uint64_t h) const noexcept { return static_cast<std::size_t>(h); }
+    };
+    std::unordered_set<std::uint64_t, IdentityHash> idHashes;
+    void NoteId(std::string_view id) {
+        if (!id.empty())
+            idHashes.insert(detail::fast_string_hash{}(id));
+    }
 
   private:
-    size_t instantiated = 0;
     const UiData& data;
     const UiServices& services;
     mutable std::unordered_map<std::string, std::optional<json::Value>> globals;
@@ -98,8 +120,13 @@ class Evaluator {
     bool memoize = false;
     void Record(EvalRead read) const;
     // The control being built depends on something reads cannot capture (animation, other controls).
-    void Volatile() const;
+    void Volatile(const char* reason = "unspecified") const;
     void SiblingView() const;
+    // The control being built reads a control found by searching the whole tree.
+    void TreeView() const;
+    static std::uint8_t ParentEscape(std::uint8_t childEscape) noexcept {
+        return childEscape == NodeMemo::kEscapeRoot ? childEscape : childEscape > 0 ? childEscape - 1 : 0;
+    }
     bool Requery(const EvalRead& read) const;
 
     struct PreviousNode {
@@ -114,13 +141,23 @@ class Evaluator {
     std::unique_ptr<LNode>* previousRoot = nullptr;
     std::unique_ptr<LNode> TryReuse(const std::string& key, const Node& node, const Vars* factoryVars,
                                     int parentLayer, float inheritedAlpha, bool parentEnabled,
-                                    bool parentVisible, const char* runtimeName, bool artwork, double age);
+                                    bool parentVisible, const char* runtimeName, bool artwork, double age,
+                                    const std::shared_ptr<const Vars>& inheritedCreation,
+                                    const Vars* creationProperties);
     void Adopt(LNode& reused, NameScope* into);
     static void Inherit(LNode& n, float inheritedAlpha, int parentLayer);
     // Folds a kept child's memo into its parent's (variable reads, reusability, build order).
     static void Keep(NodeMemo& parent, NodeMemo& child);
     static void MergeVarReads(NodeMemo& into, const NodeMemo& from);
     int widgetDepth = 0;
+    // Nesting depth of the control being instantiated, and that of the innermost control whose
+    // widget visuals rewrite its descendants (an edit box): those descendants are reused only
+    // together with it.
+    int buildDepth = 0, rewriteDepth = -1;
+    // While measuring a control's children: whether its width / height is derived from them
+    // (its "100%c" or content-sized stack). A stack panel's default extent is its children's
+    // sum then, as when the parent's extent is unknown.
+    bool parentWFromChildren = false, parentHFromChildren = false;
     int artworkDepth = 0;
     bool artworkAnimationActive = true;
 
@@ -153,7 +190,12 @@ class Evaluator {
     void MaterializeDefaults(LNode& n, const Vars* vars) const;
 
     static std::string ControlName(std::string control);
-    const LNode* FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly = false) const;
+    const LNode* FindControl(const std::string& name, bool siblingOnly, bool ancestorOnly = false,
+                             const NameScope** anchor = nullptr) const;
+    // Ids of controls instantiated (not reused) so far in this evaluation, for view lookups.
+    std::unordered_set<std::string, detail::fast_string_hash, std::equal_to<>> freshNames;
+    // A factory or collection read changed since the previous evaluation (controls may reorder).
+    bool structuralChange = false;
     const LNode* FindViewSource(const LNode& node, const json::Value& binding, const Vars* vars) const;
 
     void WrapFinal(LNode& n);
@@ -180,6 +222,18 @@ class Evaluator {
                       const json::Value* inlineHead = nullptr);
 
     void ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars);
+    // What one RunAnimation call depended on, for settled-track reuse.
+    struct AnimTrace {
+        std::vector<std::pair<std::string, std::uint64_t>> events;
+        bool settled = false; // finished, or waiting on an event: output is constant until a read changes
+        bool hasRec = false;
+    };
+    AnimTrace* animTrace = nullptr;
+    // Runs one track and records a settled read for it, or marks the control volatile.
+    void RunTracked(const std::string& ref, const std::string& ns, const std::string& key, LNode* n,
+                    std::unordered_map<std::string, json::Value>& out, const Vars* vars,
+                    const json::Value* inlineHead = nullptr);
+    json::Value SubstituteVars(const json::Value& value, const Vars* vars) const;
     void ResolveCycler(LNode& n);
     void ResolveWheelStates(LNode& wheel, const Vars* vars) const;
 

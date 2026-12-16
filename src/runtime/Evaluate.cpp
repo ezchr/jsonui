@@ -8,6 +8,7 @@
 #include "jsonui/detail/layout/WidgetVisuals.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cctype>
 #include <cmath>
@@ -112,7 +113,6 @@ void Evaluator::ResolveCycler(LNode& n) {
     const bool text = n.type == "label_cycler";
     if (!text && n.type != "image_cycler")
         return;
-    Volatile();
     n.cyclePage = n.cyclePages = 0;
     const auto* entries = n.Get(text ? "text_labels" : "images");
     if (!entries || !entries->IsArray())
@@ -127,8 +127,15 @@ void Evaluator::ResolveCycler(LNode& n) {
     if (n.cyclePages == 0)
         return;
     if (services.cyclerPages) {
-        if (const auto page = services.cyclerPages->find(n.instanceKey); page != services.cyclerPages->end())
+        const auto page = services.cyclerPages->find(n.instanceKey);
+        const bool found = page != services.cyclerPages->end();
+        if (found)
             n.cyclePage = page->second % n.cyclePages;
+        if (memoize)
+            Record({.kind = EvalRead::Kind::Cycler,
+                    .found = found,
+                    .index = found ? static_cast<int>(page->second) : -1,
+                    .a = n.instanceKey});
     }
     auto pages = entries->ArrayOrEmpty() | std::views::filter(valid);
     const auto& page = *std::next(pages.begin(), static_cast<std::ptrdiff_t>(n.cyclePage));
@@ -154,6 +161,7 @@ void Evaluator::ResolveWheelStates(LNode& wheel, const Vars* vars) const {
         return;
     }
     std::vector<LNode*> queue{&wheel};
+    bool visibilityChanged = false;
     std::unordered_map<std::string_view, LNode*> byName;
     for (std::size_t i = 0; i < queue.size(); ++i) {
         auto* node = queue[i];
@@ -184,10 +192,18 @@ void Evaluator::ResolveWheelStates(LNode& wheel, const Vars* vars) const {
                                            "' (referenced by control '" + wheel.id + "')");
             continue;
         }
-        if (!services.hostWidgetPresentation)
-            art->second->visible = wheel.wheelSlice + 1 == static_cast<int>(wheel.wheelStates.size());
+        if (!services.hostWidgetPresentation) {
+            const bool visible = wheel.wheelSlice + 1 == static_cast<int>(wheel.wheelStates.size());
+            visibilityChanged |= art->second->visible != visible;
+            art->second->visible = visible;
+        }
         wheel.wheelStates.push_back(art->second->id);
     }
+    // Controls reused from the previous evaluation keep their measurement; one whose visibility
+    // just changed here (and the controls around it) must be measured again.
+    if (visibilityChanged)
+        for (auto* node : queue)
+            node->measured = false;
 }
 
 std::unique_ptr<LNode> Evaluator::InstantiateGridItem(LNode& grid, const std::vector<Collection>& collections,
@@ -393,14 +409,17 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     const auto inheritedBag = bagOwner ? bagOwner->childBag : nullptr;
     const auto inheritedCreation = bagOwner ? bagOwner->descendantCreationProperties : nullptr;
     if (instantiated >= 100000) {
-        Volatile();
+        Volatile("instantiation limit");
         return nullptr;
     }
     ++instantiated;
     auto n = std::make_unique<LNode>();
+    static std::atomic<std::uint64_t> stamps{0};
+    n->stamp = stamps.fetch_add(1, std::memory_order_relaxed) + 1;
     n->src = &node;
     n->type = node.type;
     n->id = runtimeName ? runtimeName : node.name;
+    NoteId(n->id);
     n->widgetArtwork = artwork && (!services.hostWidgetPresentation ||
         (services.hostWidgetAnimationState && parentRecord &&
          (parentRecord->type == "button" || parentRecord->type == "toggle")));
@@ -417,18 +436,26 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         memo.hasRuntimeName = runtimeName != nullptr;
         if (runtimeName)
             memo.runtimeName = runtimeName;
-        if (widgetDepth > 0 || inheritedCreation || creationProperties)
-            memo.reusable = false;
+        memo.inheritedCreation = inheritedCreation;
+        if (creationProperties)
+            memo.creationProperties = *creationProperties;
+        if (rewriteDepth >= 0)
+            memo.escape = static_cast<std::uint8_t>(std::min(buildDepth + 1 - rewriteDepth, 254));
     }
 
     struct RecordGuard {
         LNode*& current;
         LNode* previous;
+        int& depth;
+        int& rewrite;
+        int rewriteBefore;
 
         ~RecordGuard() {
             current = previous;
+            --depth;
+            rewrite = rewriteBefore;
         }
-    } recordGuard{recording, parentRecord};
+    } recordGuard{recording, parentRecord, ++buildDepth, rewriteDepth, rewriteDepth};
 
     recording = n.get();
     NameScope scope{activeScope, n.get()};
@@ -436,16 +463,26 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     // A control that is not kept still shaped its parent: its reads (an `ignored` expression, say)
     // decide whether the parent would come out the same next time.
     const auto drop = [&]() -> std::unique_ptr<LNode> {
+        ++built;
         if (n->memo && parentRecord && parentRecord->memo) {
             auto& into = *parentRecord->memo;
             std::ranges::move(n->memo->reads, std::back_inserter(into.reads));
             MergeVarReads(into, *n->memo);
             into.reusable = into.reusable && n->memo->reusable;
+            into.escape = std::max(into.escape, ParentEscape(n->memo->escape));
+            for (const auto& name : n->memo->viewNames)
+                if (std::ranges::find(into.viewNames, name) == into.viewNames.end())
+                    into.viewNames.push_back(name);
+            into.treeLookup = into.treeLookup || n->memo->treeLookup;
         }
         return nullptr;
     };
     const auto finish = [&]() -> std::unique_ptr<LNode> {
+        ++built;
         if (n->memo) {
+            freshNames.insert(n->id);
+            if (node.name != n->id)
+                freshNames.insert(node.name);
             n->memo->visible = n->visible;
             n->memo->paint = n->paint;
             if (parentRecord && parentRecord->memo)
@@ -531,15 +568,21 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         const bool oldActive;
         ~ArtworkScope() { depth = oldDepth; active = oldActive; }
     } artworkScope{artworkDepth, artworkAnimationActive, artworkDepth, artworkAnimationActive};
+    if (memoize)
+        n->memo->artworkActive = artworkAnimationActive; // as inherited (compared on reuse)
     if (n->widgetArtwork && services.anim) {
         ++artworkDepth;
-        artworkAnimationActive &= services.anim->activeWidgetArtwork.contains(n->instanceKey);
+        const bool presented = services.anim->activeWidgetArtwork.contains(n->instanceKey);
+        artworkAnimationActive &= presented;
+        if (memoize)
+            Record({.kind = EvalRead::Kind::Artwork, .found = presented, .a = n->instanceKey});
     }
-    if (memoize && !inheritedCreation && !creationProperties) {
+    if (memoize) {
         n->memo->age = n->initialAnimationAge;
         if (auto reused =
                 TryReuse(n->instanceKey, node, factoryVars, parentLayer, inheritedAlpha, parentEnabled,
-                         parentVisible, runtimeName, artwork, n->initialAnimationAge)) {
+                         parentVisible, runtimeName, artwork, n->initialAnimationAge, inheritedCreation,
+                         creationProperties)) {
             if (parentRecord && parentRecord->memo)
                 Keep(*parentRecord->memo, *reused->memo);
             return reused;
@@ -716,16 +759,20 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         if (a->IsNumber())
             alpha = static_cast<float>(a->NumberOr());
         else if (a->IsString() && !a->StringOrEmpty().empty() && a->StringOrEmpty()[0] == '@') {
-            Volatile(); // an animated or host-driven alpha
+            // An animated or host-driven alpha: the host override is a recorded read, a track is
+            // recorded by RunTracked (volatile only while it runs).
             const auto override = services.alphaOverride
                                       ? services.alphaOverride(a->StringOrEmpty(), n->instanceKey)
                                       : std::nullopt;
+            if (memoize)
+                Record({.kind = EvalRead::Kind::Alpha, .a = a->StringOrEmpty(), .b = n->instanceKey,
+                        .number = override});
             if (override) {
                 alpha = *override;
             } else if (visible && parentVisible && artworkAnimationActive && services.anim && services.animDef) {
                 std::unordered_map<std::string, json::Value> out;
-                RunAnimation(a->StringOrEmpty(), n->src->ns, AnimKey(*n) + "|" + a->StringOrEmpty(), n.get(),
-                             out, vars);
+                RunTracked(a->StringOrEmpty(), n->src->ns, AnimKey(*n) + "|" + a->StringOrEmpty(), n.get(),
+                           out, vars);
                 const auto it = out.find("alpha");
                 alpha = it != out.end() && it->second.IsNumber() ? static_cast<float>(it->second.NumberOr())
                                                                  : 1.0f;
@@ -758,7 +805,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->childBag = inheritedBag;
     if (const auto* declared = n->Get("property_bag_for_children"); declared && declared->IsObject() &&
         !declared->ObjectOrEmpty().empty()) {
-        auto childBag = vars ? Substitute(*declared, FlattenVars(vars)) : *declared;
+        auto childBag = vars ? SubstituteVars(*declared, vars) : *declared;
         for (auto& [key, value] : childBag.As<json::Value::Object>()) {
             (void)key;
             if (value.IsString() && !value.IsLiteralString() && IsExpression(value.StringOrEmpty()) &&
@@ -810,8 +857,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     // its children are never reused. Slider visuals rewrite their thumb unconditionally.
     const bool rewritesChildren = n->type == "edit_box";
     if (rewritesChildren) {
-        Volatile();
         ++widgetDepth;
+        rewriteDepth = buildDepth; // restored when this control is done
     }
 
     struct DepthGuard {
@@ -873,7 +920,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     }
 
     if (node.gridTemplate && n->type == "grid_page_indicator") {
-        Volatile();
+        Volatile("page indicator");
         pageIndicators.emplace(n.get(), PageIndicator{collections, FlattenVars(vars), std::string(generatedScope),
                                                        parentVisible});
     } else if (node.gridTemplate) {
@@ -899,7 +946,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                 count = maxItems < 0 ? available : std::min(static_cast<int>(maxItems), available);
         }
         if (fitted) {
-            Volatile();
+            Volatile("fitted grid");
             FittedGrid fit{collections, FlattenVars(vars), std::string(generatedScope), {},
                            parentVisible, n->kids.size(), 0, available};
             for (const auto* outer = scope.parent; outer; outer = outer->parent)
@@ -917,8 +964,10 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         const auto* factory = FactoryConfig(n->p, n->type);
         const auto& config = factory ? *factory : n->p;
         const bool insertInParent = factory == &n->p && scope.parent && scope.parent->owner;
+        // Its output lives in the parent: reuse it only together with the parent's subtree (the
+        // parent is rebuilt whenever this control's factory read or any generated sibling changes).
         if (insertInParent)
-            Volatile();
+            SiblingView();
         const auto& destination = insertInParent ? *scope.parent->owner : *n;
         const bool rowsVisible = parentVisible && (insertInParent || n->visible);
         if (factory && factory != &n->p)
@@ -965,7 +1014,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             }
             auto tmpl = entry.second;
             if (entry.deferred && specialization && services.specializedFactoryTemplate) {
-                Volatile();
+                Volatile("specialized factory template");
                 tmpl = services.specializedFactoryTemplate(*entry.deferred, *specialization);
                 if (tmpl)
                     factoryVariants.push_back(tmpl);
@@ -981,6 +1030,12 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                                    request ? &request->properties : nullptr);
             if (!kid)
                 return true;
+            // A generated sibling sits beside this control, not under it: what it reads above
+            // itself is as far above this control.
+            if (insertInParent && kid->memo && n->memo) {
+                n->memo->escape = std::max(n->memo->escape, kid->memo->escape);
+                n->memo->treeLookup = n->memo->treeLookup || kid->memo->treeLookup;
+            }
             kid->ownedSource = std::move(tmpl);
             kid->fromFactory = true;
             ++generated;
@@ -1089,13 +1144,22 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     }
     AttachSiblingFactoryOutputs(*n);
     if (n->type == "selection_wheel") {
-        Volatile();
+        // ResolveWheelStates sets its state controls' visibility after they were built; a reused
+        // wheel would leave them with their build-time visibility.
+        Volatile("selection wheel");
         const auto count = jsonui::detail::wheel_slice_count(n->p);
         n->wheelSlice = jsonui::detail::wheel_initial_slice(n->p, count);
-        if (services.wheelSelections)
-            if (const auto found = services.wheelSelections->find(n->instanceKey);
-                found != services.wheelSelections->end())
+        if (services.wheelSelections) {
+            const auto found = services.wheelSelections->find(n->instanceKey);
+            const bool selected = found != services.wheelSelections->end();
+            if (selected)
                 n->wheelSlice = found->second;
+            if (memoize)
+                Record({.kind = EvalRead::Kind::Wheel,
+                        .found = selected,
+                        .index = selected ? found->second : -1,
+                        .a = n->instanceKey});
+        }
         if (!n->enabled || n->wheelSlice < 0 || n->wheelSlice >= count)
             n->wheelSlice = -1;
         ResolveWheelStates(*n, vars);
@@ -1109,7 +1173,7 @@ namespace {
 // `previous`, when given, is the last tree for the same root; unchanged controls move out of it.
 std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiServices& services, float guiW,
                                 float guiH, bool memoize, std::unique_ptr<LNode>* previous,
-                                std::size_t* reused) {
+                                std::size_t* reused, std::size_t* rebuilt = nullptr) {
     layout::Evaluator evaluator(data, services);
     evaluator.EnableMemo(memoize);
     if (AnimHost* host = services.anim) {
@@ -1145,6 +1209,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     auto tree = evaluator.Instantiate(root, {}, nullptr, 0, 1.0f);
     if (tree)
         evaluator.ResolvePageIndicators(*tree);
+    evaluator.EndReuse();
     if (reused)
         *reused = evaluator.reused;
     if (AnimHost* host = services.anim)
@@ -1199,6 +1264,8 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     }
     evaluator.Measure(*tree, guiW, guiH, layout::kUnknown, layout::kUnknown, layout::kUnknown,
                       layout::kUnknown, true);
+    if (rebuilt)
+        *rebuilt = evaluator.built;
     evaluator.LayoutTooltips(*tree, guiW, guiH);
     tree->w = guiW;
     tree->h = guiH;
@@ -1208,6 +1275,51 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
         evaluator.FitSliders(*tree);
     return tree;
 }
+}
+
+std::uint64_t LayoutDigest(const LNode& root) {
+    std::uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](std::uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    };
+    const auto f = [&](float v) {
+        mix(std::bit_cast<std::uint32_t>(v));
+    };
+    const auto str = [&](std::string_view s) {
+        mix(detail::fast_string_hash{}(s));
+    };
+    const auto visit = [&](const auto& self, const LNode& n) -> void {
+        mix(n.stamp);
+        mix((n.visible ? 1u : 0u) | (n.paint ? 2u : 0u) | (n.enabled ? 4u : 0u) | (n.scrollGesture ? 8u : 0u) |
+            (n.scrollGestureMotion ? 16u : 0u) | (n.touchScrollbar ? 32u : 0u) | (n.scrollContent ? 64u : 0u) |
+            (n.scrollHorizontal ? 128u : 0u) | (n.sliderVertical ? 256u : 0u));
+        if (!n.visible || (n.alpha <= 0 && n.descendantAlpha <= 0))
+            return;
+        for (float v : {n.x, n.y, n.w, n.h, n.ax, n.ay, n.alpha, n.descendantAlpha, n.scrollTrackTop,
+                        n.scrollTrackHeight, n.scrollMax, n.scrollTrackX, n.scrollTrackWidth, n.scrollOffset,
+                        n.scrollRange, n.scrollViewportLength, n.sliderStart, n.sliderEnd, n.textWidth,
+                        n.textMeasureWrap})
+            f(v);
+        for (float v : n.sliderThumb)
+            f(v);
+        f(n.sliderProgressRatio.value_or(-1.f));
+        if (n.nineSliceOverride)
+            for (float v : *n.nineSliceOverride)
+                f(v);
+        mix(static_cast<std::uint64_t>(n.layer));
+        mix(n.cyclePage);
+        mix(static_cast<std::uint64_t>(n.wheelSlice));
+        mix(static_cast<std::uint64_t>(n.textLines));
+        str(n.text);
+        mix(n.lines.size());
+        for (const auto& line : n.lines)
+            str(line);
+        mix(n.kids.size());
+        for (const auto& kid : n.kids)
+            self(self, *kid);
+    };
+    visit(visit, root);
+    return h;
 }
 
 std::unique_ptr<LNode> EvaluateTree(const Node& root, const UiData& data, const UiServices& services,
@@ -1232,10 +1344,30 @@ const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices
     cache.rootKey_ = rootKey;
     auto previous = std::move(cache.tree_);
     std::size_t reused = 0;
-    cache.tree_ = Evaluate(root, data, services, guiW, guiH, true, previous ? &previous : nullptr, &reused);
+    std::size_t rebuilt = 0;
+    cache.tree_ = Evaluate(root, data, services, guiW, guiH, true, previous ? &previous : nullptr, &reused,
+                           &rebuilt);
     if (cache.retainRetired && previous)
         cache.retired_.push_back(std::move(previous));
     cache.reusedControls = reused;
+    cache.rebuiltControls = rebuilt;
+    cache.volatileReasons.clear();
+    if (cache.collectVolatileReasons && cache.tree_) {
+        std::unordered_map<std::string, std::size_t> counts;
+        const auto visit = [&](const auto& self, const LNode& n) -> void {
+            if (n.memo && !n.memo->adopted && n.memo->volatileReason) {
+                ++counts[n.memo->volatileReason];
+                static const bool keys = std::getenv("JSONUI_DEBUG_VOLATILE") != nullptr;
+                if (keys)
+                    std::fprintf(stderr, "volatile %s: %s\n", n.memo->volatileReason, n.instanceKey.c_str());
+            }
+            for (const auto& kid : n.kids)
+                self(self, *kid);
+        };
+        visit(visit, *cache.tree_);
+        cache.volatileReasons.assign(counts.begin(), counts.end());
+        std::ranges::sort(cache.volatileReasons, std::greater{}, &std::pair<std::string, std::size_t>::second);
+    }
     return cache.tree_.get();
 }
 }

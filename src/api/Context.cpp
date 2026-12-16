@@ -265,6 +265,7 @@ struct screen::impl {
     std::unique_ptr<engine::Node> tree;
     // The previous evaluation; layout reuses every control whose inputs did not change.
     engine::EvaluationCache cache;
+    evaluation_stats stats;
     std::uint64_t content_generation = 0;
     frame output;
     bool dirty = true, compile_dirty = true;
@@ -908,8 +909,16 @@ const frame& screen::layout(extent viewport) {
             p->cache.Reset();
         const auto* result =
             engine::EvaluateTree(*p->tree, p->data, svc, p->cache, viewport.width, viewport.height);
-        for (int pass = 1; pass < 8 && p->anim.replayNeeded; ++pass)
+        p->stats.reused = p->cache.reusedControls;
+        p->stats.rebuilt = p->cache.rebuiltControls;
+        p->stats.passes = 1;
+        for (int pass = 1; pass < 8 && p->anim.replayNeeded; ++pass) {
             result = engine::EvaluateTree(*p->tree, p->data, svc, p->cache, viewport.width, viewport.height);
+            p->stats.reused += p->cache.reusedControls;
+            p->stats.rebuilt += p->cache.rebuiltControls;
+            ++p->stats.passes;
+        }
+        p->stats.volatile_reasons = p->cache.volatileReasons;
         if (result)
             emit(p->output, *result, p->clipEvents);
     } else {
@@ -961,6 +970,14 @@ const build_report& screen::report() const {
 
 bool screen::animating() const {
     return p->anim.animating || p->widgets.scrolling();
+}
+
+const evaluation_stats& screen::last_evaluation() const noexcept {
+    return p->stats;
+}
+
+void screen::collect_volatile_reasons(bool on) {
+    p->cache.collectVolatileReasons = on;
 }
 
 size_t screen::evaluation_count() const {
