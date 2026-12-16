@@ -169,7 +169,7 @@ void Evaluator::WrapFinal(LNode& n) {
         return;
     // Like the game, keep only the lines whose step fits the label's height and end the last kept
     // line with an ellipsis: drop its last letter, then more until the three dots fit the width.
-    const float padding = static_cast<float>(n.Num("line_padding", 0));
+    const float padding = detail::label_number(n.p, "line_padding", 0.f);
     const float step = LineStep(scale, font, padding), box = FirstLineBox(scale, font, padding);
     std::size_t count = 1;
     while (count < n.lines.size() && step * static_cast<float>(count) + std::min(step, box) <= n.h)

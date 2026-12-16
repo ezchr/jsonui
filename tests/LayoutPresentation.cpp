@@ -196,6 +196,14 @@ void layout_tests() {
     evaluator.Measure(root,200,100,kUnknown,kUnknown,kUnknown,kUnknown,true);
     evaluator.Place(root,0,0);
     assert(label.lines.size()==1 && near(label.h,8)); // game: the 8-unit first-line box
+    label.p.Set("line_padding", json::Value(true));
+    root.measured = label.measured = false;
+    evaluator.Measure(root, 200, 100, kUnknown, kUnknown, kUnknown, kUnknown, true);
+    assert(near(label.h, 9));
+    label.p.Set("font_scale_factor", json::Value(false));
+    root.measured = label.measured = false;
+    evaluator.Measure(root, 200, 100, kUnknown, kUnknown, kUnknown, kUnknown, true);
+    assert(near(label.h, 0));
 }
 }
 int main() {
