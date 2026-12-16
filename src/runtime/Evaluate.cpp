@@ -467,6 +467,10 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         ++built;
         if (n->memo && parentRecord && parentRecord->memo) {
             auto& into = *parentRecord->memo;
+            if (n->memo->absentState)
+                into.reads.push_back({.kind = EvalRead::Kind::State, .a = n->instanceKey});
+            if (n->memo->absentOverride)
+                into.reads.push_back({.kind = EvalRead::Kind::Override, .a = n->instanceKey});
             std::ranges::move(n->memo->reads, std::back_inserter(into.reads));
             MergeVarReads(into, *n->memo);
             into.reusable = into.reusable && n->memo->reusable;
@@ -552,11 +556,25 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         n->index = collections.back().index;
     }
 
-    n->instanceKey = node.path.empty() ? node.name : node.path;
+    const auto& path = node.path.empty() ? node.name : node.path;
+    if (!generatedScope.empty() || !collections.empty()) {
+        std::size_t bytes = path.size() + generatedScope.size();
+        for (const auto& c : collections)
+            bytes += c.name.size() + c.identity.size() + 8;
+        n->instanceKey.reserve(bytes);
+    }
+    n->instanceKey = path;
     n->instanceKey += generatedScope;
     for (const auto& c : collections) {
-        n->instanceKey += "|" + EscapeKey(c.name) + ":" +
-                          (c.identity.empty() ? std::to_string(c.index) : "id:" + EscapeKey(c.identity));
+        n->instanceKey += '|';
+        n->instanceKey += EscapeKey(c.name);
+        n->instanceKey += ':';
+        if (c.identity.empty())
+            n->instanceKey += std::to_string(c.index);
+        else {
+            n->instanceKey += "id:";
+            n->instanceKey += EscapeKey(c.identity);
+        }
         if (c.age > 0)
             n->initialAnimationAge = c.age;
     }
@@ -611,10 +629,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     }
     if (services.controlProperties) {
         const auto* state = services.controlProperties(n->instanceKey);
-        if (memoize) {
+        if (memoize && !state)
+            n->memo->absentState = true;
+        if (memoize && state) {
             EvalRead read{.kind = EvalRead::Kind::State, .a = n->instanceKey};
-            if (state)
-                read.vars = *state;
+            read.vars = *state;
             Record(std::move(read));
         }
         if (state) {
@@ -668,10 +687,11 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     const auto applyOverrides = [&] {
         if (services.controlOverrides) {
             const auto* values = services.controlOverrides(n->instanceKey);
-            if (memoize) {
+            if (memoize && !values)
+                n->memo->absentOverride = true;
+            if (memoize && values) {
                 EvalRead read{.kind = EvalRead::Kind::Override, .a = n->instanceKey};
-                if (values)
-                    read.vars = *values;
+                read.vars = *values;
                 Record(std::move(read));
             }
             if (values) {
@@ -738,7 +758,9 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         services.anim->liveInstances.insert(key);
         const bool destroyed =
             !services.anim->destroyed.empty() && services.anim->destroyed.contains(n->instanceKey);
-        if (memoize)
+        // Only dropped controls need an owned destroyed read. Retained nodes
+        // are tested directly against the host's usually empty destroyed set.
+        if (memoize && destroyed)
             Record({.kind = EvalRead::Kind::Destroyed, .found = destroyed, .a = n->instanceKey});
         if (destroyed) {
             services.anim->destroyedSeen.insert(n->instanceKey);

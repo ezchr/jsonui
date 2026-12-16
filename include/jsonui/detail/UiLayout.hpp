@@ -300,6 +300,10 @@ struct NodeMemo {
     // besides `viewNames`, its result can change only when host factories or collections
     // reorder existing controls, which then makes it depend on the whole tree.
     bool treeLookup = false;
+    // Null state reads borrow the retained control's instance key. A dropped
+    // control transfers these dependencies to its parent with an owned key.
+    bool absentState = false;
+    bool absentOverride = false;
     // Radio toggles number themselves in build order per group: the group counters this subtree
     // started from (first toggle of each group) and left behind (after its last toggle).
     std::vector<std::pair<std::string, int>> radioIn, radioOut;

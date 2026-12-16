@@ -266,6 +266,12 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
                      (&n == root.get() && memo.escape != 0 && memo.escape != NodeMemo::kEscapeRoot);
         for (auto& kid : n.kids)
             stale = (kid && kid->memo ? self(self, *kid) : true) || stale;
+        if (!stale && services.anim && !services.anim->destroyed.empty())
+            stale = services.anim->destroyed.contains(n.instanceKey);
+        if (!stale && memo.absentState && services.controlProperties)
+            stale = services.controlProperties(n.instanceKey) != nullptr;
+        if (!stale && memo.absentOverride && services.controlOverrides)
+            stale = services.controlOverrides(n.instanceKey) != nullptr;
         if (!stale)
             stale = !std::ranges::all_of(memo.reads, [&](const EvalRead& read) {
                 if (Requery(read))

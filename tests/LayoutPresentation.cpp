@@ -34,8 +34,13 @@ void retained_layout_test() {
     services.hostWidgetPresentation = true;
     services.textWidth = [](const std::string& s, float scale, FontKind) { return s.size() * 6.f * scale; };
     Vars overrides;
+    bool overrideActive = false;
+    Vars state;
+    services.controlProperties = [&](std::string_view key) -> const Vars* {
+        return key == "caption" && !state.empty() ? &state : nullptr;
+    };
     services.controlOverrides = [&](std::string_view key) -> const Vars* {
-        return key == "caption" ? &overrides : nullptr;
+        return key == "caption" && overrideActive ? &overrides : nullptr;
     };
     EvaluationCache cache;
     Node root;
@@ -56,6 +61,11 @@ void retained_layout_test() {
     assert(cache.Digest() == first);
     assert(evaluate(240)->w == 240 && !cache.keptLayout);
     assert(cache.Digest() != first && cache.Digest() == LayoutDigest(*cache.Tree()));
+    state["#edit_display_text"] = json::Value("State");
+    assert(evaluate(240)->kids.at(0)->text == "State" && !cache.keptLayout);
+    state.clear();
+    assert(evaluate(240)->kids.at(0)->text == "Initial" && !cache.keptLayout);
+    overrideActive = true;
     overrides["#edit_display_text"] = json::Value("Changed");
     assert(evaluate(240)->kids.at(0)->text == "Changed" && !cache.keptLayout);
     assert(cache.Digest() == LayoutDigest(*cache.Tree()));
