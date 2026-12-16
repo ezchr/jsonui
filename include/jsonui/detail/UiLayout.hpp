@@ -435,14 +435,20 @@ class EvaluationCache {
         else
             tree_.reset();
         root_ = nullptr;
+        digest_.reset();
+        keptLayout = false;
     }
 
     const LNode* Tree() const noexcept {
         return tree_.get();
     }
 
-    // Statistics of the last evaluation: controls moved over from the previous tree, and controls
-    // instantiated anew (rebuilt). An idle screen should rebuild close to none.
+    // Compute once on demand. Kept layouts have exactly the same geometry and stamps.
+    std::uint64_t Digest();
+
+    // True only when the entire previous layout, including its placement, survived this pass.
+    bool keptLayout = false;
+    // Number of controls moved over from the previous tree and instantiated anew.
     std::size_t reusedControls = 0;
     std::size_t rebuiltControls = 0;
     // When set, the reasons that kept controls from being reused in the last evaluation, with
@@ -461,11 +467,13 @@ class EvaluationCache {
     friend const LNode* EvaluateTree(const Node&, const UiData&, const UiServices&, EvaluationCache&, float,
                                      float);
     std::unique_ptr<LNode> tree_;
+    std::optional<std::uint64_t> digest_;
     std::vector<std::unique_ptr<LNode>> retired_;
     const Node* root_ = nullptr;
     const AnimHost* anim_ = nullptr;
     std::uint64_t generation_ = 0, recEpoch_ = 0;
     float guiScale_ = 0;
+    bool hostPresentation_ = false, hostAnimations_ = false;
     std::string rootKey_;
 };
 

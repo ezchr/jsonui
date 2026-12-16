@@ -116,6 +116,10 @@ bool Evaluator::Requery(const EvalRead& read) const {
     using Kind = EvalRead::Kind;
     switch (read.kind) {
     case Kind::Global: {
+        // Comparing a cached string/array directly avoids copying it into a temporary per binding.
+        if (services.cacheHostReads)
+            if (const auto it = globals.find(read.a); it != globals.end())
+                return it->second.has_value() == read.found && (!read.found || *it->second == read.value);
         json::Value value;
         const bool found = ReadGlobal(read.a, value);
         return found == read.found && (!found || value == read.value);
@@ -233,6 +237,10 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     // Post-order: a control is stale when any of its own reads changed or any child is stale.
     const auto visit = [&](const auto& self, LNode& n) -> bool {
         auto& memo = *n.memo;
+        NoteType(n.type);
+        // Scroll positions and grid dimensions can be read after instantiation, outside memo.reads.
+        if (hasScroll || n.type == "grid" || n.type == "grid_page_indicator")
+            mayKeepLayout = false;
         memo.adopted = false;
         memo.nextRank = 0;
         // The root has no ancestor to be reused with, except for reads of the whole tree.
@@ -375,6 +383,7 @@ std::unique_ptr<LNode> Evaluator::TryReuse(const std::string& key, const Node& n
         Inherit(*reusedNode, inheritedAlpha, parentLayer);
     // The caller pushed a name scope for the control it was about to build; the reused subtree
     // registers its names in the scope above it, exactly where the rebuilt control would have.
+    keptLayout = !parent && mayKeepLayout;
     Adopt(*reusedNode, activeScope ? activeScope->parent : nullptr);
     for (const auto& [group, end] : reusedNode->memo->radioOut)
         radioIndices[group] = end;
@@ -424,6 +433,13 @@ void Evaluator::Adopt(LNode& root, NameScope* into) {
                     rec->previousVisible = rec->seen + 1 == epoch && rec->visible;
                     rec->seen = epoch;
                 }
+        }
+        // No name lookups, placement or measurement follow an intact root. Still advance the
+        // animation epoch and keep binding records live, including those in hidden subtrees.
+        if (keptLayout) {
+            for (auto& kid : n.kids)
+                self(self, *kid);
+            return;
         }
         ResetLayout(n);
         // Names propagate like the original builds did: the source alias first, then the subtree

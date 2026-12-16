@@ -418,6 +418,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->stamp = stamps.fetch_add(1, std::memory_order_relaxed) + 1;
     n->src = &node;
     n->type = node.type;
+    NoteType(n->type);
     n->id = runtimeName ? runtimeName : node.name;
     NoteId(n->id);
     n->widgetArtwork = artwork && (!services.hostWidgetPresentation ||
@@ -1173,7 +1174,8 @@ namespace {
 // `previous`, when given, is the last tree for the same root; unchanged controls move out of it.
 std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiServices& services, float guiW,
                                 float guiH, bool memoize, std::unique_ptr<LNode>* previous,
-                                std::size_t* reused, std::size_t* rebuilt = nullptr) {
+                                std::size_t* reused, std::size_t* rebuilt = nullptr,
+                                bool* keptLayout = nullptr) {
     layout::Evaluator evaluator(data, services);
     evaluator.EnableMemo(memoize);
     if (AnimHost* host = services.anim) {
@@ -1204,8 +1206,13 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
             if (rec.second.finished && !rec.second.destroyName.empty())
                 host->destroyed.insert(rec.second.destroyName);
     }
-    if (previous)
+    if (previous) {
+        const auto* host = services.anim;
+        evaluator.mayKeepLayout = (*previous)->w == guiW && (*previous)->h == guiH &&
+                                  !(*previous)->hasArtworkAnimation &&
+                                  (!host || (host->activeWidgetArtwork.empty() && !host->events.contains("screen.exit_pop")));
         evaluator.PrepareReuse(*previous);
+    }
     auto tree = evaluator.Instantiate(root, {}, nullptr, 0, 1.0f);
     if (tree)
         evaluator.ResolvePageIndicators(*tree);
@@ -1241,6 +1248,11 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
             if (rec.transitionEvent == "screen.exit_pop" && !visible.contains(rec.ownerKey))
                 rec.transitionUntil = host->now;
     }
+    if (evaluator.keptLayout) {
+        if (keptLayout)
+            *keptLayout = true;
+        return tree;
+    }
     if (!services.hostWidgetPresentation || services.hostWidgetAnimationState) {
         layout::ApplyWidgetVisuals(*tree, services.hostWidgetPresentation);
         if (auto* host = services.anim; host &&
@@ -1266,15 +1278,23 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
                       layout::kUnknown, true);
     if (rebuilt)
         *rebuilt = evaluator.built;
-    evaluator.LayoutTooltips(*tree, guiW, guiH);
+    if (evaluator.hasTooltip)
+        evaluator.LayoutTooltips(*tree, guiW, guiH);
     tree->w = guiW;
     tree->h = guiH;
     evaluator.Place(*tree, 0, 0);
-    evaluator.FitScrollbars(*tree);
-    if (!services.hostWidgetPresentation)
+    if (evaluator.hasScroll)
+        evaluator.FitScrollbars(*tree);
+    if (evaluator.hasSlider && !services.hostWidgetPresentation)
         evaluator.FitSliders(*tree);
     return tree;
 }
+}
+
+std::uint64_t EvaluationCache::Digest() {
+    if (!digest_)
+        digest_ = tree_ ? LayoutDigest(*tree_) : 0;
+    return *digest_;
 }
 
 std::uint64_t LayoutDigest(const LNode& root) {
@@ -1334,25 +1354,32 @@ const LNode* EvaluateTree(const Node& root, const UiData& data, const UiServices
     // screens; anything else that changes the meaning of a reused control resets too.
     const bool fresh = cache.root_ != &root || cache.generation_ != services.contentGeneration ||
                        cache.anim_ != services.anim || (services.anim && services.anim->rootKey != rootKey) ||
-                       cache.rootKey_ != rootKey || cache.guiScale_ != services.guiScale;
+                       cache.rootKey_ != rootKey || cache.guiScale_ != services.guiScale ||
+                       cache.hostPresentation_ != services.hostWidgetPresentation ||
+                       cache.hostAnimations_ != services.hostWidgetAnimationState;
     if (fresh)
         cache.Reset();
     cache.root_ = &root;
     cache.generation_ = services.contentGeneration;
     cache.guiScale_ = services.guiScale;
+    cache.hostPresentation_ = services.hostWidgetPresentation;
+    cache.hostAnimations_ = services.hostWidgetAnimationState;
+    cache.keptLayout = false;
     cache.anim_ = services.anim;
     cache.rootKey_ = rootKey;
     auto previous = std::move(cache.tree_);
     std::size_t reused = 0;
     std::size_t rebuilt = 0;
     cache.tree_ = Evaluate(root, data, services, guiW, guiH, true, previous ? &previous : nullptr, &reused,
-                           &rebuilt);
+                           &rebuilt, &cache.keptLayout);
     if (cache.retainRetired && previous)
         cache.retired_.push_back(std::move(previous));
+    if (!cache.keptLayout)
+        cache.digest_.reset();
     cache.reusedControls = reused;
     cache.rebuiltControls = rebuilt;
     cache.volatileReasons.clear();
-    if (cache.collectVolatileReasons && cache.tree_) {
+    if (cache.collectVolatileReasons && cache.tree_ && !cache.keptLayout) {
         std::unordered_map<std::string, std::size_t> counts;
         const auto visit = [&](const auto& self, const LNode& n) -> void {
             if (n.memo && !n.memo->adopted && n.memo->volatileReason) {

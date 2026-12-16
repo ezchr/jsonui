@@ -893,8 +893,7 @@ const frame& screen::layout(extent viewport) {
     svc.scrollWrites = &writes;
     p->output.viewport = viewport;
     p->output.mode = p->mode;
-    p->output.controls.clear();
-    p->output.draws.clear();
+    bool reuseOutput = false;
     // The previous live set views keys in the previous trees, which the cache retains until pruned.
     p->cache.retainRetired = true;
     auto previous = std::move(p->anim.liveInstances);
@@ -919,9 +918,18 @@ const frame& screen::layout(extent viewport) {
             ++p->stats.passes;
         }
         p->stats.volatile_reasons = p->cache.volatileReasons;
-        if (result)
-            emit(p->output, *result, p->clipEvents);
+        // A replay may have replaced the tree before its final pass. Only a single unchanged
+        // pass can reuse the public frame, which owns copies of the controls and property bags.
+        reuseOutput = result && p->cache.keptLayout && p->stats.passes == 1;
+        if (!reuseOutput) {
+            p->output.controls.clear();
+            p->output.draws.clear();
+            if (result)
+                emit(p->output, *result, p->clipEvents);
+        }
     } else {
+        p->output.controls.clear();
+        p->output.draws.clear();
         p->cache.Reset();
         p->anim.bindingRecs.clear();
         p->anim.recs.clear();
@@ -952,11 +960,11 @@ const frame& screen::layout(extent viewport) {
         else
             p->widgets.reset_scroll_motion(key, v);
     }
-    const auto layer_less = [&](auto a, auto b) {
+    const auto layer_less = [&](const auto& a, const auto& b) {
         return p->output.controls[a.control_index].layer < p->output.controls[b.control_index].layer;
     };
     auto& draws = p->output.draws;
-    if (!std::is_sorted(draws.begin(), draws.end(), layer_less))
+    if (!reuseOutput && !std::is_sorted(draws.begin(), draws.end(), layer_less))
         std::stable_sort(draws.begin(), draws.end(), layer_less);
     p->dirty = false;
     p->anim.pendingUpdates.clear();

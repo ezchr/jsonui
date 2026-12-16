@@ -25,6 +25,51 @@ LNode& child(LNode& parent, const char* id, const char* type) {
     return ref;
 }
 bool near(float a, float b) { return std::abs(a-b) < .0001f; }
+void retained_layout_test() {
+    EmptyData data;
+    UiServices services;
+    AnimHost anim;
+    services.anim = &anim;
+    services.cacheHostReads = true;
+    services.hostWidgetPresentation = true;
+    services.textWidth = [](const std::string& s, float scale, FontKind) { return s.size() * 6.f * scale; };
+    Vars overrides;
+    services.controlOverrides = [&](std::string_view key) -> const Vars* {
+        return key == "caption" ? &overrides : nullptr;
+    };
+    EvaluationCache cache;
+    Node root;
+    root.name = root.path = "stack";
+    root.type = "stack_panel";
+    auto& label = *root.children.emplace_back(std::make_unique<Node>());
+    label.name = label.path = "caption";
+    label.type = "label";
+    label.props.Set("text", json::Value("Initial"));
+    const auto evaluate = [&](float width) {
+        return EvaluateTree(root, data, services, cache, width, 200.f);
+    };
+    const auto first = LayoutDigest(*evaluate(320));
+    assert(!cache.keptLayout && cache.Digest() == first);
+    ++anim.now;
+    assert(LayoutDigest(*evaluate(320)) == first && cache.keptLayout);
+    assert(cache.rebuiltControls == 0 && cache.reusedControls == 2 && anim.liveInstances.size() == 2);
+    assert(cache.Digest() == first);
+    assert(evaluate(240)->w == 240 && !cache.keptLayout);
+    assert(cache.Digest() != first && cache.Digest() == LayoutDigest(*cache.Tree()));
+    overrides["#edit_display_text"] = json::Value("Changed");
+    assert(evaluate(240)->kids.at(0)->text == "Changed" && !cache.keptLayout);
+    assert(cache.Digest() == LayoutDigest(*cache.Tree()));
+    ++services.contentGeneration;
+    evaluate(240);
+    assert(!cache.keptLayout);
+    root.type = "scroll_view";
+    cache.Reset();
+    evaluate(240);
+    services.scrollOffset = 12.f;
+    evaluate(240);
+    assert(!cache.keptLayout);
+}
+
 void native_backup_font_test() {
     EmptyData data;
     UiServices services;
@@ -229,6 +274,7 @@ void layout_tests() {
 }
 }
 int main() {
+    retained_layout_test();
     hover_tests();
     native_backup_font_test();
     for (bool external : {false,true}) for (bool incremental : {false,true}) authored_hover_tests(external,incremental);
