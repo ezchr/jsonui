@@ -748,6 +748,10 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             visible = true;
     }
     n->visible = visible;
+    // Keep the parent and its binding reads. A title change can activate
+    // it on the next evaluation, without populating every inactive grid.
+    if (node.deferDisabledPanel && !deferredView && !visible && !n->enabled && !artwork)
+        return finish();
     ResolveCycler(*n);
     if (n->type == "selection_wheel" && !n->bag.Find("#hover_slice"))
         n->bag.Set("#hover_slice", json::Value(-1));

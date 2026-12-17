@@ -803,7 +803,9 @@ void Evaluator::RunTracked(const std::string& ref, const std::string& ns, const 
 void Evaluator::ApplyAnimations(LNode& n, const std::string& instanceKey, const Vars* vars) {
     if (!services.anim || !n.src)
         return;
-    services.anim->evaluatedAnimationOwners.emplace(instanceKey);
+    // Owners are consulted only to retire tracks from a previous evaluation.
+    if (!services.anim->recs.empty())
+        services.anim->evaluatedAnimationOwners.emplace(instanceKey);
     const auto isTrack = [](const json::Value* v) {
         return v && ((v->IsString() && v->StringOrEmpty().starts_with('@')) ||
                      (v->IsObject() && v->Find("anim_type")));

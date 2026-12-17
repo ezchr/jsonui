@@ -56,6 +56,28 @@ const LNode* Evaluator::FindControl(const std::string& name, bool siblingOnly, b
     if (!root)
         return nullptr;
 
+    // For ordinary sibling bindings the first two breadth-first levels
+    // are already available in document order. Preserve the full search
+    // for reordered siblings, injected factory output and deeper references.
+    if (siblingOnly && root->pendingChildren.empty() && siblingFactoryOutputs.empty()) {
+        if (root->owner->id == name) {
+            if (anchor)
+                *anchor = root;
+            return root->owner;
+        }
+        for (const auto& child : root->owner->kids)
+            if (child && child->id == name) {
+                if (anchor)
+                    *anchor = child.get() == activeScope->owner ? activeScope : root;
+                return child.get();
+            }
+        if (activeScope->owner->id == name) {
+            if (anchor)
+                *anchor = activeScope;
+            return activeScope->owner;
+        }
+    }
+
     // The searching control's ancestry, as (owner, child scope) pairs: a short chain, searched
     // linearly. Scratch storage is reused across lookups (view bindings run this per control).
     struct Candidate {

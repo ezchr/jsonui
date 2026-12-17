@@ -159,6 +159,8 @@ struct Node {
     std::vector<json::Value> bindings;
     std::vector<std::string> bindingSignatures;
     bool hasBindingPlan = false;
+    // Set by a form host only on independent, title-selected panels.
+    bool deferDisabledPanel = false;
     std::vector<std::size_t> childBindingOrder, propertyBindingOrder;
 
     std::vector<json::Value> conditionalVariables;
