@@ -6,6 +6,9 @@
 #include <array>
 #include <cctype>
 #include <fstream>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace jsonui {
 namespace fs = std::filesystem;
@@ -31,13 +34,54 @@ std::string fold_ascii(std::string text) {
     return text;
 }
 
+// Folded directory listings for the case-insensitive fallback: a missing name is looked up
+// once per directory instead of listing the directory on every miss (sidecar and .tga probes
+// miss often, and texture folders can hold thousands of files). Cleared by assets::invalidate.
+struct folded_listing {
+    std::unordered_map<std::string, fs::path> names; // folded name -> path (empty: ambiguous)
+};
+std::mutex listings_mutex;
+std::unordered_map<std::string, std::shared_ptr<const folded_listing>> listings;
+
+std::shared_ptr<const folded_listing> listing(const fs::path& dir) {
+    const auto key = dir.generic_string();
+    {
+        std::lock_guard lock(listings_mutex);
+        if (auto it = listings.find(key); it != listings.end())
+            return it->second;
+    }
+    auto out = std::make_shared<folded_listing>();
+    std::error_code error;
+    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, error), end;
+         !error && it != end; it.increment(error)) {
+        auto [slot, added] = out->names.try_emplace(fold_ascii(it->path().filename().string()), it->path());
+        if (!added)
+            slot->second.clear(); // two names differ only by case: pick neither
+    }
+    std::lock_guard lock(listings_mutex);
+    if (listings.size() >= 4096)
+        listings.clear();
+    listings.insert_or_assign(key, out);
+    return out;
+}
+
 std::optional<fs::path> safe_file(const fs::path& root, const fs::path& relative) {
     if (!valid_relative(relative))
         return {};
     std::error_code error;
-    const auto base = fs::weakly_canonical(root, error);
-    if (error)
-        return {};
+    fs::path base;
+    {
+        // A root's canonical form, once (each lookup asked the file system again).
+        static std::mutex bases_mutex;
+        static std::unordered_map<std::string, fs::path> bases;
+        std::lock_guard lock(bases_mutex);
+        auto& b = bases[root.generic_string()];
+        if (b.empty())
+            b = fs::weakly_canonical(root, error);
+        if (error)
+            return {};
+        base = b;
+    }
     auto candidate = root / relative;
     if (!fs::is_regular_file(candidate, error)) {
         // Some vanilla references use Windows-style case-insensitive file names.
@@ -51,19 +95,11 @@ std::optional<fs::path> safe_file(const fs::path& root, const fs::path& relative
                 continue;
             }
             error.clear();
-            std::optional<fs::path> match;
-            const auto folded = fold_ascii(piece.string());
-            for (fs::directory_iterator it(candidate, fs::directory_options::skip_permission_denied, error),
-                 end;
-                 !error && it != end; it.increment(error)) {
-                if (fold_ascii(it->path().filename().string()) != folded)
-                    continue;
-                if (match)
-                    return {};
-                match = it->path();
-            }
-            if (error || !match)
+            const auto found = listing(candidate);
+            const auto it = found->names.find(fold_ascii(piece.string()));
+            if (it == found->names.end() || it->second.empty())
                 return {};
+            std::optional<fs::path> match = it->second;
             candidate = *match;
         }
     }
@@ -349,5 +385,7 @@ void assets::invalidate() {
     pixels_.clear();
     archives_.clear();
     compatibility_textures_.reset();
+    std::lock_guard lock(listings_mutex);
+    listings.clear();
 }
 }
