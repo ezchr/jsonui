@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <span>
 
 namespace jsonui::engine::layout {
 namespace {
@@ -48,8 +49,10 @@ void ResetLayout(LNode& n) {
 } // namespace
 
 void Evaluator::Record(EvalRead read) const {
-    if (memoize && recording && recording->memo)
+    if (memoize && recording && recording->memo) {
+        recording->memo->animationReads |= read.kind == EvalRead::Kind::Animation;
         recording->memo->reads.push_back(std::move(read));
+    }
 }
 
 void Evaluator::Volatile(const char* reason) const {
@@ -179,7 +182,8 @@ bool Evaluator::Requery(const EvalRead& read) const {
     case Kind::BindingRec: {
         if (!services.anim)
             return false;
-        const auto it = services.anim->bindingRecs.find(read.a);
+        const auto it = services.anim->bindingRecs.find(
+            read.keyHash ? detail::hashed_view(read.a, read.keyHash) : detail::hashed_view(read.a));
         if (it == services.anim->bindingRecs.end())
             return !read.found;
         const bool same = it->second.hasValue == read.found && (!read.found || it->second.value == read.value);
@@ -440,7 +444,8 @@ void Evaluator::Adopt(LNode& root, NameScope* into) {
             // Settled animation tracks: their records stay current exactly as a rebuild running
             // them would leave them (seen this epoch, ticked now, consulted events observed).
             bool animated = false;
-            for (const auto& read : memo.reads) {
+            for (const auto& read : memo.animationReads ? std::span<const EvalRead>(memo.reads)
+                                                         : std::span<const EvalRead>()) {
                 if (read.kind != EvalRead::Kind::Animation)
                     continue;
                 animated = true;

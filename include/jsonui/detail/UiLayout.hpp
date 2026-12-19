@@ -121,7 +121,9 @@ struct AnimHost {
         bool readOnce = false, delivered = false;
     };
 
-    std::unordered_map<std::string, BindingRec> bindingRecs;
+    // Keys are long (instance path + binding signature). The transparent hash lets incremental
+    // validation look a record up with a hash computed once, when the read was recorded.
+    std::unordered_map<std::string, BindingRec, detail::hashed_view_hash, detail::hashed_view_equal> bindingRecs;
     std::unordered_map<std::string, std::array<float, 4>> imageSlices;
     struct AnchoredOffset {
         std::array<float, 2> fractions{};
@@ -279,6 +281,8 @@ struct EvalRead {
     // counter when recorded: while no event fired since, the per-event check is skipped.
     std::array<std::uint64_t, 4> serials{};
     std::uint64_t epoch = 0;
+    // BindingRec: fast_string_hash of `a`, so validation does not hash the long key again.
+    std::size_t keyHash = 0;
     std::vector<std::pair<std::string, std::uint64_t>> events;
 };
 
@@ -324,6 +328,7 @@ struct NodeMemo {
     bool reusable = true;        // false when it depends on animation, other controls or time
     const char* volatileReason = nullptr; // why `reusable` is false (diagnostics)
     bool animationOwner = false; // visible when built, so it registered as an animation owner
+    bool animationReads = false; // `reads` holds an Animation read (Adopt refreshes those tracks)
     // Own contributions to the inherited alpha and layer, so a reused subtree follows a parent fade.
     float ownAlpha = 1;
     int ownLayer = 0;

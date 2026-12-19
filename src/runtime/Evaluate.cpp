@@ -471,6 +471,7 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                 into.reads.push_back({.kind = EvalRead::Kind::State, .a = n->instanceKey});
             if (n->memo->absentOverride)
                 into.reads.push_back({.kind = EvalRead::Kind::Override, .a = n->instanceKey});
+            into.animationReads |= n->memo->animationReads;
             std::ranges::move(n->memo->reads, std::back_inserter(into.reads));
             MergeVarReads(into, *n->memo);
             into.reusable = into.reusable && n->memo->reusable;
@@ -750,8 +751,17 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     n->visible = visible;
     // Keep the parent and its binding reads. A title change can activate
     // it on the next evaluation, without populating every inactive grid.
-    if (node.deferDisabledPanel && !deferredView && !visible && !n->enabled && !artwork)
+    // The control stays in the tree, so it is live: its binding records (which its memo points
+    // to) must survive this evaluation like any other control's.
+    if (node.deferDisabledPanel && !deferredView && !visible && !n->enabled && !artwork) {
+        if (services.anim) {
+            const detail::hashed_view key(n->instanceKey);
+            if (n->memo)
+                n->memo->keyHash = key.hash;
+            services.anim->liveInstances.insert(key);
+        }
         return finish();
+    }
     ResolveCycler(*n);
     if (n->type == "selection_wheel" && !n->bag.Find("#hover_slice"))
         n->bag.Set("#hover_slice", json::Value(-1));
@@ -1255,8 +1265,13 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
                      : std::next(it);
     if (AnimHost* host = services.anim)
         std::erase_if(host->bindingRecs, [&](const auto& entry) {
-            return !host->liveInstances.contains(std::string_view(entry.second.ownerKey)) ||
-                   host->epoch - entry.second.seen > 600;
+            // Controls of the new tree hold raw pointers to their records (NodeMemo::bindingRecs)
+            // and refresh `seen` when their bindings run or when they are adopted, so a record
+            // seen in this evaluation may belong to a control that is reused next time: never
+            // free it. Freeing one left a dangling pointer that Adopt wrote through.
+            return entry.second.seen != host->epoch &&
+                   (!host->liveInstances.contains(std::string_view(entry.second.ownerKey)) ||
+                    host->epoch - entry.second.seen > 600);
         });
     if (!tree)
         return nullptr;

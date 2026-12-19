@@ -579,7 +579,8 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     Record({.kind = EvalRead::Kind::BindingRec,
                             .found = rec->hasValue,
                             .a = *recKey,
-                            .value = rec->hasValue ? rec->value : json::Value()});
+                            .value = rec->hasValue ? rec->value : json::Value(),
+                            .keyHash = detail::fast_string_hash{}(*recKey)});
                 if (rec) {
                     rec->delivered = false;
                     if (rec->hasValue)
