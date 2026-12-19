@@ -204,6 +204,10 @@ class EvaluationCache;
 
 struct UiServices {
     bool hostWidgetPresentation = false;
+    // Leave the children of a hidden control unevaluated until it is shown (its own bindings,
+    // #visible among them, are still evaluated). For hosts whose packs keep many screens in one
+    // tree and switch them by bindings, such as server forms selected by their title.
+    bool deferHiddenSubtrees = false;
     // A host supplies #hovered/#pressed by instance key and presents animated button/toggle artwork.
     bool hostWidgetAnimationState = false;
     // Bump when anything that evaluation reads without going through UiData changes (language,

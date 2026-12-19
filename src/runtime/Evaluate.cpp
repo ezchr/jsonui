@@ -753,7 +753,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     // it on the next evaluation, without populating every inactive grid.
     // The control stays in the tree, so it is live: its binding records (which its memo points
     // to) must survive this evaluation like any other control's.
-    if (node.deferDisabledPanel && !deferredView && !visible && !n->enabled && !artwork) {
+    if (((node.deferDisabledPanel && !n->enabled) || services.deferHiddenSubtrees) && !deferredView && !visible &&
+        !artwork) {
         if (services.anim) {
             const detail::hashed_view key(n->instanceKey);
             if (n->memo)
