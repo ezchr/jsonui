@@ -71,6 +71,14 @@ int main() {
     texture = pack.texture("textures/ui/panel");
     check(texture && texture->width == 64, "Invalidate dimensions cache");
 
+    f.png("base/textures/ui/Mixed_Case.png", 12, 12);
+    check(!pack.resolve("textures/ui/late.png"), "Missing file");
+    f.png("base/textures/ui/Late.png", 4, 4);
+    pack.invalidate();
+    check(pack.resolve("textures/ui/mixed_case.png").has_value(), "Case-insensitive file name");
+    check(pack.resolve("Textures/UI/MIXED_CASE.png").has_value(), "Case-insensitive directories");
+    check(pack.resolve("textures/ui/late.png").has_value(), "Invalidate directory listings");
+
     fs::create_directories(f.root / "archived/__brarchive/textures");
     const auto archive = f.root / "archived/__brarchive/textures/ui.brarchive";
     const std::string_view packed_png("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x18\0\0\0\x0c", 24);
