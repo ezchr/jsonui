@@ -150,8 +150,11 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
                 const auto* page = fonts_->page(q.page);
                 if (!page)
                     continue;
-                const bool linear =
-                    q.kind != glyph_kind::bitmap || (q.smooth && static_cast<int>(gs + .5f) % 2 == 1);
+                // A bitmap glyph drawn smaller than its cell (a label below scale 1) is filtered:
+                // nearest sampling drops whole columns of the one-texel strokes ('t' drawn as ':').
+                const bool minified = q.dst.height < q.src.height - .01f || q.dst.width < q.src.width - .01f;
+                const bool linear = q.kind != glyph_kind::bitmap || minified ||
+                                    (q.smooth && static_cast<int>(gs + .5f) % 2 == 1);
                 cv.textured(dst, q.src, *page, clip, tint, linear, false,
                             q.kind == glyph_kind::sdf        ? sample_mode::sdf
                             : q.kind == glyph_kind::coverage ? sample_mode::coverage
