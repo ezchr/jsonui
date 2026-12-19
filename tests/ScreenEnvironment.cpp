@@ -87,6 +87,41 @@ int main() {
     seedCatalog.set_ui_profile(ui_profile::classic);
     CHECK(paths(seedCatalog.layout(view), "sheet").size() == 2);
 
+    value screensDocument;
+    CHECK(value::Parse(R"({
+        "namespace":"form_screens",
+        "entry":{"type":"panel","size":[10,10],"controls":[
+            {"title":{"type":"label","text":"Entry","size":[10,10]}}]},
+        "page":{"type":"screen","controls":[
+            {"shop":{"type":"panel","visible":"#shop_open","bindings":[{"binding_name":"#shop_open"}],
+                "controls":[{"a@form_screens.entry":{}},{"b@form_screens.entry":{}}]}},
+            {"bank":{"type":"panel","visible":"#bank_open","bindings":[{"binding_name":"#bank_open"}],
+                "controls":[{"c@form_screens.entry":{}},{"d@form_screens.entry":{}}]}}
+        ]}
+    })",
+                       screensDocument, gridError));
+    const auto rebuilt = [&](bool defer) {
+        auto screens = ctx.create_document(screensDocument, "form_screens.page");
+        services options;
+        options.deferHiddenSubtrees = defer;
+        screens.set_services(options);
+        screens.set("#shop_open", value(true));
+        screens.set("#bank_open", value(false));
+        screens.layout(view);
+        return screens.last_evaluation().rebuilt;
+    };
+    CHECK(rebuilt(true) + 4 == rebuilt(false)); // the hidden screen's two entries and their labels
+    auto formScreens = ctx.create_document(screensDocument, "form_screens.page");
+    services deferring;
+    deferring.deferHiddenSubtrees = true;
+    formScreens.set_services(deferring);
+    formScreens.set("#shop_open", value(true));
+    formScreens.set("#bank_open", value(false));
+    CHECK(paths(formScreens.layout(view), "a").size() == 1 && paths(formScreens.layout(view), "c").empty());
+    formScreens.set("#shop_open", value(false));
+    formScreens.set("#bank_open", value(true));
+    CHECK(paths(formScreens.layout(view), "c").size() == 1 && paths(formScreens.layout(view), "a").empty());
+
     value editionDocument;
     CHECK(value::Parse(R"JSON({
         "namespace":"studio_noticeboard",
