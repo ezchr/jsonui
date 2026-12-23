@@ -68,6 +68,7 @@ int main() {
         "empty_page":{"type":"screen","controls":[{"grid@samples.empty":{}}]},
         "vertical_page":{"type":"screen","controls":[{"grid@samples.vertical":{}}]},
         "horizontal_page":{"type":"screen","controls":[{"grid@samples.horizontal":{}}]},
+        "single_page":{"type":"screen","controls":[{"grid@samples.horizontal":{"maximum_grid_items":1}}]},
         "float_limit_page":{"type":"screen","controls":[{"grid@samples.horizontal":{"maximum_grid_items":5.0}}]},
         "fit":{"type":"grid","grid_dimensions":[7,4],"grid_fill_direction":"horizontal",
             "grid_item_template":"samples.tile","size":["100%","default"]},
@@ -120,7 +121,11 @@ int main() {
     CHECK(columns.size() == 5 && columns[1].x == 0 && columns[1].y == 7 && columns[4].x == 22);
     auto rowMajor = ctx.create_document(gridDocument, "samples.horizontal_page");
     const auto rows = tiles(rowMajor.layout(view));
-    CHECK(rows.size() == 5 && rows[1].x == 11 && rows[1].y == 0 && rows[4].y == 14);
+    // 2 columns of 11 in 24: 1 left over on each side.
+    CHECK(rows.size() == 5 && rows[0].x == 1 && rows[1].x == 12 && rows[1].y == 0 && rows[4].y == 14);
+    auto oneOfTwo = ctx.create_document(gridDocument, "samples.single_page");
+    const auto single = tiles(oneOfTwo.layout(view));
+    CHECK(single.size() == 1 && single[0].x == 1); // the empty column still counts
     auto floatLimit = ctx.create_document(gridDocument, "samples.float_limit_page");
     CHECK(tiles(floatLimit.layout(view)).empty());
     auto fit = ctx.create_document(gridDocument, "samples.fit_page");
