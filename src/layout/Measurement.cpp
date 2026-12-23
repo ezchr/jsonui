@@ -508,6 +508,18 @@ void Evaluator::PlaceGrid(LNode& n, std::vector<LNode*>& live, float ax, float a
     std::vector<float> x(colWidth.size() + 1, 0), y(rowHeight.size() + 1, 0);
     for (size_t c = 0; c < colWidth.size(); ++c)
         x[c + 1] = x[c] + colWidth[c];
+    // A horizontally rescaling grid keeps the width its columns leave over on both sides alike
+    // (measured on the client: 3 columns of 100 in a grid of 325 start 12.5 in).
+    // Columns no item is in yet count as wide as the widest.
+    if (n.type == "grid" && n.Str("grid_rescaling_type") == "horizontal" && !colWidth.empty()) {
+        const float widest = *std::ranges::max_element(colWidth);
+        float used = 0;
+        for (const float w : colWidth)
+            used += w > 0 ? w : widest;
+        const float left = std::max(0.0f, (n.w - used) / 2);
+        for (float& column : x)
+            column += left;
+    }
     for (size_t r = 0; r < rowHeight.size(); ++r)
         y[r + 1] = y[r] + rowHeight[r];
     for (size_t i = 0; i < live.size(); ++i) {
