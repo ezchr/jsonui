@@ -248,6 +248,17 @@ class Compiler {
         if (pos_ == text_.size())
             return false;
         const char c = text_[pos_];
+        if (c == '%' && text_.substr(pos_).starts_with("%.")) {
+            const auto digits = pos_ + 2;
+            auto end = digits;
+            while (end < text_.size() && text_[end] >= '0' && text_[end] <= '9')
+                ++end;
+            if (end == digits || end == text_.size() || text_[end] != 's')
+                return false;
+            std::string format(text_.substr(pos_, end + 1 - pos_));
+            pos_ = end + 1;
+            return emit(Op::literal, Value(std::move(format)));
+        }
         if (c == '\'' || c == '"') {
             ++pos_;
             std::string literal;

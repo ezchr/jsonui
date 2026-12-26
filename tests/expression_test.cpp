@@ -41,6 +41,12 @@ int main() {
     CHECK(EvalExpression("(9 / 0)", env, result) && result.NumberOr() == 9);
     CHECK(EvalExpression("(2 * 'foo')", env, result) && result.NumberOr() == 2);
     CHECK(EvalExpression("('%.3s' * 'abcdef')", env, result) && result.StringOrEmpty() == "abc");
+    CHECK(EvalExpression("(%.3s * 'abcdef')", env, result) && result.StringOrEmpty() == "abc");
+    CHECK(EvalExpression("(%.1s * ((%.4s * 'aAbBcc') - 'aA'))", env, result) &&
+          result.StringOrEmpty() == "b");
+    CHECK(EvalExpression("(%.3s * '\xE2\x98\x85x')", env, result) &&
+          result.StringOrEmpty() == "\xE2\x98\x85");
+    CHECK(EvalExpression("(13 % 5)", env, result) && result.NumberOr() == 3);
     CHECK(EvalExpression("('unused' * 'sample')", env, result) && result.StringOrEmpty() == "sample");
     CHECK(EvalExpression("('%. +2tail s' * 'sample')", env, result) && result.StringOrEmpty() == "sa");
     CHECK(EvalExpression("('%.-2s' * 'sample')", env, result) && result.StringOrEmpty() == "sample");
