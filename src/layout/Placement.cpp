@@ -37,10 +37,16 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     // axis, that would be circular (and collapse to zero): the stack then takes its children laid end to end.
     // common.scroll_bar_and_track sizes the scrollbar column this way ("100%c" around a "default" stack).
     const bool stackVertical = isStack && StackVertical(n);
-    // A stack panel with no size at all (implicit "default") also takes its children's sum inside a
-    // parent whose extent comes from its children, where the parent's size would be circular.
-    const bool implicitSize = isStack && !n.Get("size");
-    // A size-less stack whose visible children are all sized by their own content along its axis
+    // A stack panel with "default" along its axis, written or because it has no size, also takes its
+    // children's sum inside a parent whose extent comes from its children, where the parent's size would
+    // be circular. This has to hold once that extent is known as well: a chest form measures its
+    // inventory block a second time then.
+    Dim wd, hd;
+    SizeSpecs(n, wd, hd);
+    const Dim& mainSpec = stackVertical ? hd : wd;
+    const bool defaultMain = isStack && !mainSpec.empty() && mainSpec.begin() + 1 == mainSpec.end() &&
+                             mainSpec.begin()->kind == Term::Default;
+    // Such a stack whose visible children are all sized by their own content along its axis
     // (pixels, "100%c"/"100%cm", label text) is as long as those children, like Bedrock: the
     // vanilla hud_title_text stack (offset [0, -19], centred by its default anchor) then sits just
     // above the screen's centre instead of filling the screen with its first line at the very top.
@@ -61,13 +67,11 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
     };
     const bool contentW =
         fitted || (isStack && !stackVertical &&
-                   (!Known(pw) || (implicitSize && (parentWFromChildren || contentChildren(false)))));
+                   (!Known(pw) || (defaultMain && (parentWFromChildren || contentChildren(false)))));
     const bool contentH =
         fitted || (isStack && stackVertical &&
-                   (!Known(ph) || (implicitSize && (parentHFromChildren || contentChildren(true)))));
+                   (!Known(ph) || (defaultMain && (parentHFromChildren || contentChildren(true)))));
 
-    Dim wd, hd;
-    SizeSpecs(n, wd, hd);
     if (viewport) {
         wd = {{Term::Px, pw, 1}};
         hd = {{Term::Px, ph, 1}};
