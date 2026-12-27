@@ -65,11 +65,16 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
         }
         return any;
     };
+    // A grid with a template and a "default" size takes its cells. Reading the parent's extent there made
+    // a "100%c" parent leave the grid out: chest forms drew a background without room for their slots.
+    const auto takesCells = [&](const Dim& spec) {
+        return n.type == "grid" && n.src && n.src->gridTemplate && UsesKind(spec, Term::Default);
+    };
     const bool contentW =
-        fitted || (isStack && !stackVertical &&
+        fitted || takesCells(wd) || (isStack && !stackVertical &&
                    (!Known(pw) || (defaultMain && (parentWFromChildren || contentChildren(false)))));
     const bool contentH =
-        fitted || (isStack && stackVertical &&
+        fitted || takesCells(hd) || (isStack && stackVertical &&
                    (!Known(ph) || (defaultMain && (parentHFromChildren || contentChildren(true)))));
 
     if (viewport) {
