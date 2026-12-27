@@ -631,6 +631,8 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 const bool deliverOffset =
                     offset && (!rec || !rec->delivered || rec->value.Dump() != value.Dump());
                 if (rec) {
+                    if (!rec->hasValue || rec->value != value)
+                        ++services.anim->bindingRecChanges;
                     rec->value = value;
                     rec->hasValue = true;
                     rec->delivered = true;
@@ -1028,8 +1030,11 @@ std::string Evaluator::ResolveText(LNode& n, const Vars* vars) {
         if (Lookup(n, "#text", vars, b))
             text = b.Text();
     }
+    const auto finish = [this](std::string finished) {
+        return services.displayText ? services.displayText(std::move(finished)) : finished;
+    };
     if (!n.Bool("localize", true) || !services.localize || text.empty())
-        return text;
+        return finish(std::move(text));
     text = services.localize(text);
     // Hosts pass format arguments for %s/%d/%1 slots through the "#text_arguments" binding.
     std::vector<std::string> arguments;
@@ -1043,9 +1048,9 @@ std::string Evaluator::ResolveText(LNode& n, const Vars* vars) {
             arguments.push_back(argument.Text());
     else if (!bound.IsNull())
         arguments.push_back(bound.Text());
-    return format_localized(text, arguments, [this](std::string_view key) {
+    return finish(format_localized(text, arguments, [this](std::string_view key) {
         return services.localize(std::string(key));
-    });
+    }));
 }
 
 }

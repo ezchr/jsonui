@@ -129,6 +129,9 @@ struct AnimHost {
     // validation look a record up with a hash computed once, when the read was recorded.
     std::unordered_map<std::string, BindingRec, detail::hashed_view_hash, detail::hashed_view_equal> bindingRecs;
     std::size_t seenBindingRecs = 0; // how many of them were seen in this epoch
+    // Counts the changes of what the records hold. A kept branch whose records were compared at this
+    // count does not have to look any of them up again.
+    std::uint64_t bindingRecChanges = 0;
     std::unordered_map<std::string, std::array<float, 4>> imageSlices;
     struct AnchoredOffset {
         std::array<float, 2> fractions{};
@@ -155,6 +158,10 @@ struct AnimHost {
     std::string rootKey;
     KeySet destroyed;
     KeySet destroyedSeen;
+    // A control was added to `destroyed` since the kept tree was checked against it, so a kept
+    // branch may still hold that control.
+    bool destroyedGrew = false;
+    bool destroyedAdded = false; // the same for the evaluation that runs now, for the next one
 
     double TransitionRemaining(const std::string& event) const {
         const auto serial = eventSerials.find(event);
@@ -205,6 +212,7 @@ struct AnimHost {
         eventSerials.clear();
         activeWidgetArtwork.clear();
         notifications = {};
+        ++bindingRecChanges;
         for (auto& [key, record] : bindingRecs) {
             record.value = {};
             record.hasValue = record.readOnce = record.delivered = false;
@@ -260,6 +268,9 @@ struct UiServices {
     const std::unordered_map<std::string, int>* wheelSelections = nullptr;
     std::unordered_set<std::string>* controlDiagnostics = nullptr;
     std::function<std::string(const std::string& key)> localize;
+    // Rewrites a label's finished text before it is measured, for example to show the key that a
+    // player bound to an action. Bindings and expressions still read the text as it was given.
+    std::function<std::string(std::string text)> displayText;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
     float guiScale = 1;
@@ -329,6 +340,7 @@ struct SubtreeIndex {
     std::vector<LNode*> tracked;
     std::vector<const EvalRead*> reads;
     ControlIdFilter ids;
+    std::uint64_t bindingRecChanges = 0; // AnimHost::bindingRecChanges when the reads last held
     bool hasGrid = false;
 };
 
@@ -392,7 +404,7 @@ struct NodeMemo {
     float ownAlpha = 1;
     int ownLayer = 0;
     bool propagateAlpha = false;
-    bool simplePlacement = false; // root only: no scrollbar or tooltip projection last frame
+    bool simplePlacement = false; // root only: no tooltip projection last frame
     bool adopted = false; // reused into the current tree
 
     // Only host-owned presentation can reuse placement. Built-in widget

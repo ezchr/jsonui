@@ -747,7 +747,7 @@ void Evaluator::RunAnimation(const std::string& ref, const std::string& ns, cons
                 }
             }
             if (!rec.destroyName.empty()) {
-                host->destroyed.insert(rec.destroyName);
+                host->destroyedAdded |= host->destroyed.insert(rec.destroyName).second;
                 rec.finished = true;
                 host->animating = true;
                 break;

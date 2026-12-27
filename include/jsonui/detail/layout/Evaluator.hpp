@@ -56,6 +56,7 @@ class Evaluator {
     }
 
     AnimHost::KeyViews previousInstances;
+    std::deque<std::string> previousStorage; // the live keys in previousInstances that no control holds
     std::unique_ptr<RetainedLayout>* retained = nullptr;
     bool mayKeepLayout = false, keptLayout = false;
     bool reopened = false; // the host opened the screen again since the previous tree
@@ -142,6 +143,8 @@ class Evaluator {
     }
     bool Requery(const EvalRead& read) const;
     bool SameReads(const std::vector<const EvalRead*>& reads) const;
+    bool InScrollView() const;
+    std::uint64_t bindingRecChanges = 0; // of the host, when the previous tree was compared
 
     struct PreviousNode {
         LNode* node;
