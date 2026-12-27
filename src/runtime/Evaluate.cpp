@@ -1295,6 +1295,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
                 return a.text.data() == b.text.data() && a.text.size() == b.text.size() && a.hash == b.hash;
             })) {
             evaluator.previousInstances.swap(host->liveInstances);
+            evaluator.previousStorage.swap(host->liveStorage);
         } else {
             if (retained)
                 retained->reset();
@@ -1321,11 +1322,14 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
             }
             host->Fire("screen.entrance_push");
         }
-        host->destroyed.clear();
+        const auto known = std::exchange(host->destroyed, {});
         host->destroyedSeen.clear();
+        host->destroyedGrew = std::exchange(host->destroyedAdded, false);
         for (const auto& rec : host->recs)
-            if (rec.second.finished && !rec.second.destroyName.empty())
+            if (rec.second.finished && !rec.second.destroyName.empty()) {
                 host->destroyed.insert(rec.second.destroyName);
+                host->destroyedGrew = host->destroyedGrew || !known.contains(rec.second.destroyName);
+            }
     }
     if (previous) {
         const auto* host = services.anim;

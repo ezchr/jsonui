@@ -158,6 +158,10 @@ struct AnimHost {
     std::string rootKey;
     KeySet destroyed;
     KeySet destroyedSeen;
+    // A control was added to `destroyed` since the kept tree was checked against it, so a kept
+    // branch may still hold that control.
+    bool destroyedGrew = false;
+    bool destroyedAdded = false; // the same for the evaluation that runs now, for the next one
 
     double TransitionRemaining(const std::string& event) const {
         const auto serial = eventSerials.find(event);

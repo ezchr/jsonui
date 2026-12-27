@@ -720,6 +720,41 @@ int main() {
     curves.update(.25);
     CHECK(weight("out_exp", 1023. / 1024) && weight("both_exp", 2047. / 2048));
     CHECK(weight("spring", 1) && weight("back", 1) && weight("elastic", 1));
+
+    // A row that ends itself stays away, and costs nothing, while the list that held it is kept.
+    value listDoc;
+    CHECK(value::Parse(R"({
+        "namespace":"feed",
+        "page":{"type":"screen","controls":[
+            {"moving":{"type":"panel","size":[8,8],"anims":[
+                {"anim_type":"offset","duration":100,"from":[0,0],"to":[100,0]}]}},
+            {"list":{"type":"stack_panel","size":[50,"100%c"],"factory":{"name":"lines",
+                "control_ids":{"line":"line@feed.line"}}}}]},
+        "line":{"type":"panel","size":[50,10],"controls":[{"slot":{"type":"panel","size":[50,10],
+            "anims":[{"anim_type":"wait","duration":0.2,"destroy_at_end":"line"}]}}]}
+    })",
+                       listDoc, offsetError));
+    auto feed = ctx.create_document(listDoc, "feed.page");
+    std::vector<factory_item> lines(3);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        lines[i].id = "line";
+        lines[i].identity = "message:" + std::to_string(i);
+    }
+    feed.set_factory("lines", lines);
+    const auto linesShown = [&] {
+        return std::ranges::count(feed.layout(viewport).controls, "line", &control::id);
+    };
+    CHECK(linesShown() == 3);
+    feed.update(.3);
+    linesShown();
+    feed.update(.1);
+    CHECK(linesShown() == 0);
+    for (int frame = 0; frame < 12; ++frame) {
+        feed.update(1. / 60);
+        CHECK(linesShown() == 0);
+        // Only the moving panel and the page around it.
+        CHECK(feed.last_evaluation().rebuilt <= 2);
+    }
     std::cout << "Animation track forms, scheduled events, late frames, resets, hidden playheads, exact "
                  "deadlines and collection metadata passed\n";
 }

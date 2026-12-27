@@ -63,7 +63,7 @@ template <class T> void AddMissing(std::vector<T>& into, const std::vector<T>& f
 bool CanIndex(const UiServices& services) {
     return services.cacheHostReads && services.hostWidgetPresentation && !services.hostWidgetAnimationState &&
            !services.controlProperties && !services.controlOverrides &&
-           (!services.anim || services.anim->destroyed.empty());
+           (!services.anim || !services.anim->destroyedGrew);
 }
 
 // Only collapse reads with identical keys and answers. The host still supplies
@@ -314,8 +314,14 @@ bool Evaluator::Requery(const EvalRead& read) const {
     case Kind::Alpha:
         return (services.alphaOverride ? services.alphaOverride(read.a, read.b) : std::nullopt) ==
                read.number;
-    case Kind::Destroyed:
-        return (services.anim && services.anim->destroyed.contains(read.a)) == read.found;
+    case Kind::Destroyed: {
+        const bool destroyed = services.anim && services.anim->destroyed.contains(read.a);
+        // A kept branch does not build the control again, so note here that it is still left out.
+        // Otherwise its finished track is dropped, and the control comes back to end once more.
+        if (destroyed)
+            services.anim->destroyedSeen.insert(read.a);
+        return destroyed == read.found;
+    }
     case Kind::Radio: {
         const auto* selection = services.radioSelection;
         const auto it = selection ? selection->find(read.a) : decltype(selection->end()){};
@@ -457,6 +463,7 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     if (!previousInstances.empty()) {
         previousInstances.clear();
         services.anim->liveInstances.swap(previousInstances);
+        previousStorage.clear();
     }
     const bool indexable = root->memo->simplePlacement && CanIndex(services);
     bool hasGrid = false;
@@ -734,6 +741,7 @@ void Evaluator::Adopt(LNode& root, bool child) {
         reused += index.controls;
         if (host) {
             host->liveInstances.swap(previousInstances);
+            host->liveStorage.swap(previousStorage);
             for (auto* node : index.tracked)
                 refresh(*node);
         }

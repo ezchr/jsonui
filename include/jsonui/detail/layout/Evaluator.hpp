@@ -56,6 +56,7 @@ class Evaluator {
     }
 
     AnimHost::KeyViews previousInstances;
+    std::deque<std::string> previousStorage; // the live keys in previousInstances that no control holds
     std::unique_ptr<RetainedLayout>* retained = nullptr;
     bool mayKeepLayout = false, keptLayout = false;
     bool reopened = false; // the host opened the screen again since the previous tree
