@@ -264,6 +264,9 @@ struct UiServices {
     const std::unordered_map<std::string, int>* wheelSelections = nullptr;
     std::unordered_set<std::string>* controlDiagnostics = nullptr;
     std::function<std::string(const std::string& key)> localize;
+    // Rewrites a label's finished text before it is measured, for example to show the key that a
+    // player bound to an action. Bindings and expressions still read the text as it was given.
+    std::function<std::string(std::string text)> displayText;
     // When set, label measurement uses the Bedrock text layout engine (fonts from the pack).
     std::shared_ptr<const font_system> fonts;
     float guiScale = 1;
