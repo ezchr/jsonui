@@ -631,6 +631,8 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 const bool deliverOffset =
                     offset && (!rec || !rec->delivered || rec->value.Dump() != value.Dump());
                 if (rec) {
+                    if (!rec->hasValue || rec->value != value)
+                        ++services.anim->bindingRecChanges;
                     rec->value = value;
                     rec->hasValue = true;
                     rec->delivered = true;

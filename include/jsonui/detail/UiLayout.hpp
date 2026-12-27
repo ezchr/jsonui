@@ -129,6 +129,9 @@ struct AnimHost {
     // validation look a record up with a hash computed once, when the read was recorded.
     std::unordered_map<std::string, BindingRec, detail::hashed_view_hash, detail::hashed_view_equal> bindingRecs;
     std::size_t seenBindingRecs = 0; // how many of them were seen in this epoch
+    // Counts the changes of what the records hold. A kept branch whose records were compared at this
+    // count does not have to look any of them up again.
+    std::uint64_t bindingRecChanges = 0;
     std::unordered_map<std::string, std::array<float, 4>> imageSlices;
     struct AnchoredOffset {
         std::array<float, 2> fractions{};
@@ -205,6 +208,7 @@ struct AnimHost {
         eventSerials.clear();
         activeWidgetArtwork.clear();
         notifications = {};
+        ++bindingRecChanges;
         for (auto& [key, record] : bindingRecs) {
             record.value = {};
             record.hasValue = record.readOnce = record.delivered = false;
@@ -329,6 +333,7 @@ struct SubtreeIndex {
     std::vector<LNode*> tracked;
     std::vector<const EvalRead*> reads;
     ControlIdFilter ids;
+    std::uint64_t bindingRecChanges = 0; // AnimHost::bindingRecChanges when the reads last held
     bool hasGrid = false;
 };
 
@@ -392,7 +397,7 @@ struct NodeMemo {
     float ownAlpha = 1;
     int ownLayer = 0;
     bool propagateAlpha = false;
-    bool simplePlacement = false; // root only: no scrollbar or tooltip projection last frame
+    bool simplePlacement = false; // root only: no tooltip projection last frame
     bool adopted = false; // reused into the current tree
 
     // Only host-owned presentation can reuse placement. Built-in widget

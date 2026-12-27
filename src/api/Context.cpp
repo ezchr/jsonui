@@ -487,6 +487,7 @@ void screen::set(std::string_view name, value v) {
     if (!name.starts_with('#'))
         throw std::invalid_argument("jsonui: binding name must start with #");
     for (const auto& path : p->widgets.external_write(name)) {
+        ++p->anim.bindingRecChanges;
         std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
             return item.first.starts_with(path + "|binding:");
         });
@@ -527,6 +528,7 @@ bool screen::unset_variable(std::string_view name) {
 
 void screen::set_collection(std::string_view name, std::vector<bindings> rows) {
     for (const auto& path : p->widgets.external_write({}, name)) {
+        ++p->anim.bindingRecChanges;
         std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
             return item.first.starts_with(path + "|binding:");
         });
@@ -725,6 +727,7 @@ void screen::apply_input_impl(const std::vector<input_event>& events, std::vecto
                 assign(rows->second[static_cast<std::size_t>(write.row)], write.name, std::move(write.data));
             }
 
+            ++p->anim.bindingRecChanges;
             std::erase_if(p->anim.bindingRecs, [&](const auto& item) {
                 return item.first.starts_with(write.path + "|binding:");
             });
@@ -958,6 +961,7 @@ const frame& screen::layout(extent viewport) {
         p->output.controls.clear();
         p->output.draws.clear();
         p->cache.Reset();
+        ++p->anim.bindingRecChanges;
         p->anim.bindingRecs.clear();
         p->anim.recs.clear();
         p->anim.activeWidgetArtwork.clear();

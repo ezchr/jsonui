@@ -142,6 +142,8 @@ class Evaluator {
     }
     bool Requery(const EvalRead& read) const;
     bool SameReads(const std::vector<const EvalRead*>& reads) const;
+    bool InScrollView() const;
+    std::uint64_t bindingRecChanges = 0; // of the host, when the previous tree was compared
 
     struct PreviousNode {
         LNode* node;

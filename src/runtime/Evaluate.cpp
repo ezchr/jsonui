@@ -1314,6 +1314,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
                 host->recs.clear();
                 host->activeWidgetArtwork.clear();
                 host->bindingRecs.clear();
+                ++host->bindingRecChanges;
                 host->events.clear();
                 host->eventSerials.clear();
                 host->notifications = {};
@@ -1431,7 +1432,7 @@ std::unique_ptr<LNode> Evaluate(const Node& root, const UiData& data, const UiSe
     if (evaluator.hasSlider && !services.hostWidgetPresentation)
         evaluator.FitSliders(*tree);
     if (tree->memo)
-        tree->memo->simplePlacement = !evaluator.hasScroll && !evaluator.hasTooltip;
+        tree->memo->simplePlacement = !evaluator.hasTooltip;
     return tree;
 }
 }

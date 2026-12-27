@@ -118,21 +118,21 @@ template <class Visit> void VisitChildren(LNode& n, bool ordered, Visit&& visit)
     }
 }
 
-std::unique_ptr<SubtreeIndex> IndexSubtree(LNode& root, std::size_t count, bool animated) {
+// These controls require per-frame bookkeeping in PrepareReuse.
+bool NeedsVisit(const LNode& node) {
+    return node.type == "scroll_view" || node.type == "tooltip_trigger" || node.type == "slider" ||
+           node.type == "grid_page_indicator" || node.scrollContent || node.scrollViewport ||
+           node.scrollMax > 0 || (node.type == "grid" && HasExternalDimensions(node));
+}
+
+std::unique_ptr<SubtreeIndex> IndexSubtree(LNode& root, bool animated) {
     auto index = std::make_unique<SubtreeIndex>();
-    index->controls = count;
     ReadSet seen;
     const auto visit = [&](const auto& self, LNode& node, bool visible) -> bool {
-        // These controls require per-frame bookkeeping in PrepareReuse.
-        if (node.type == "scroll_view" || node.type == "tooltip_trigger" || node.type == "slider" ||
-            node.type == "grid_page_indicator" || node.scrollContent || node.scrollViewport ||
-            node.scrollMax > 0)
+        if (NeedsVisit(node))
             return false;
-        if (node.type == "grid") {
-            if (HasExternalDimensions(node))
-                return false;
-            index->hasGrid = true;
-        }
+        index->hasGrid |= node.type == "grid";
+        ++index->controls;
         // Ordinary placement can hide a visible child, but cannot expose one
         // hidden at instantiation. The latter stays in its reset state.
         visible = visible && node.memo->visible;
@@ -154,7 +154,7 @@ std::unique_ptr<SubtreeIndex> IndexSubtree(LNode& root, std::size_t count, bool 
     if (animated) {
         // Duplicate keys retain the first owner in binding order, which can
         // differ from the document order used to validate dependencies.
-        index->instances.reserve(count);
+        index->instances.reserve(index->controls);
         const auto collect = [&](const auto& self, LNode& n) -> void {
             index->instances.emplace_back(n.instanceKey, n.memo->keyHash);
             if (n.memo->animationReads || !n.memo->bindingRecs.empty())
@@ -166,6 +166,46 @@ std::unique_ptr<SubtreeIndex> IndexSubtree(LNode& root, std::size_t count, bool 
         collect(collect, root);
     }
     return index;
+}
+
+// Indexes the largest branches below a kept control that need no visit every frame. One control that
+// does, such as a scrolling list, leaves the branches beside it indexed. The time an index saves pays
+// for it only on large branches.
+void IndexBranches(LNode& root, bool animated, std::uint64_t recordChanges) {
+    constexpr std::size_t least = 64;
+    struct Branch {
+        std::size_t controls = 1;
+        bool indexable = true;
+    };
+    const auto index = [&](LNode& n) {
+        if (n.memo->subtree)
+            return;
+        n.memo->subtree = IndexSubtree(n, animated);
+        if (n.memo->subtree)
+            n.memo->subtree->bindingRecChanges = recordChanges;
+    };
+    const auto visit = [&](const auto& self, LNode& n) -> Branch {
+        if (n.memo->subtree)
+            return {n.memo->subtree->controls, true};
+        Branch branch{1, !NeedsVisit(n)};
+        // Fitting a scrollbar moves and hides controls below its view after they were placed.
+        if (n.type == "scroll_view")
+            return branch;
+        std::vector<LNode*> large;
+        for (auto& kid : n.kids) {
+            const auto below = self(self, *kid);
+            branch.controls += below.controls;
+            branch.indexable = branch.indexable && below.indexable;
+            if (below.indexable && below.controls >= least)
+                large.push_back(kid.get());
+        }
+        if (!branch.indexable)
+            for (auto* kid : large)
+                index(*kid);
+        return branch;
+    };
+    if (const auto branch = visit(visit, root); branch.indexable && branch.controls >= least)
+        index(root);
 }
 
 std::unique_ptr<RetainedLayout> IndexLayout(LNode& root, std::size_t count, const AnimHost* host) {
@@ -354,6 +394,15 @@ bool Evaluator::SameReads(const std::vector<const EvalRead*>& reads) const {
     return same;
 }
 
+// Fitting a scrollbar moves and hides controls below its view after they were placed, so nothing
+// below one is indexed.
+bool Evaluator::InScrollView() const {
+    for (const auto* scope = activeScope; scope; scope = scope->parent)
+        if (scope->owner->type == "scroll_view")
+            return true;
+    return false;
+}
+
 void Evaluator::MergeVarReads(NodeMemo& into, const NodeMemo& from) {
     AddMissing(into.vars, from.vars);
     AddMissing(into.viewNames, from.viewNames);
@@ -393,6 +442,7 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     previous.clear();
     previousRoot = &root;
     structuralChange = false;
+    bindingRecChanges = services.anim ? services.anim->bindingRecChanges : 0;
     if (!root || !root->memo)
         return;
     if (retained && *retained) {
@@ -414,9 +464,11 @@ void Evaluator::PrepareReuse(std::unique_ptr<LNode>& root) {
     const auto visit = [&](const auto& self, LNode& n) -> bool {
         auto& memo = *n.memo;
         if (memo.subtree) {
+            const bool sameRecords = memo.subtree->bindingRecChanges == bindingRecChanges;
             if (!reopened && indexable && std::ranges::all_of(memo.subtree->reads, [&](const EvalRead* read) {
-                    return Requery(*read);
+                    return (sameRecords && read->kind == EvalRead::Kind::BindingRec) || Requery(*read);
                 })) {
+                memo.subtree->bindingRecChanges = bindingRecChanges;
                 hasGrid |= memo.subtree->hasGrid;
                 memo.adopted = false;
                 memo.stale = false;
@@ -687,10 +739,10 @@ void Evaluator::Adopt(LNode& root, bool child) {
         }
         return;
     }
-    if (!keptLayout && root.memo->subtree) {
-        const auto& index = *root.memo->subtree;
+    const auto adoptIndexed = [&](LNode& n) {
+        const auto& index = *n.memo->subtree;
         idFilter |= index.ids;
-        root.memo->adopted = true;
+        n.memo->adopted = true;
         reused += index.controls;
         if (host) {
             for (const auto& key : index.instances)
@@ -700,10 +752,13 @@ void Evaluator::Adopt(LNode& root, bool child) {
         }
         for (auto* control : index.placed)
             ResetLayout(*control);
-        return;
-    }
+    };
     const auto visit = [&](const auto& self, LNode& n) -> void {
         auto& memo = *n.memo;
+        if (!keptLayout && memo.subtree) {
+            adoptIndexed(n);
+            return;
+        }
         memo.adopted = true;
         memo.nextRank = 0;
         ++reused;
@@ -724,12 +779,9 @@ void Evaluator::Adopt(LNode& root, bool child) {
         });
         NoteId(n.id);
     };
-    const auto start = reused;
     visit(visit, root);
-    // Amortize the index over large, independently retained branches only.
-    if (child && !hasScroll && !hasTooltip && !root.memo->subtree && reused - start >= 64 &&
-        CanIndex(services))
-        root.memo->subtree = IndexSubtree(root, reused - start, host != nullptr);
+    if (child && !keptLayout && !hasTooltip && CanIndex(services) && !InScrollView())
+        IndexBranches(root, host != nullptr, bindingRecChanges);
     if (keptLayout && retained && !hasScroll && CanIndex(services))
         *retained = IndexLayout(root, reused, host);
 }
