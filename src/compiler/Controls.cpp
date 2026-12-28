@@ -472,8 +472,7 @@ class Builder {
                     continue;
                 bool apply = true;
                 if (const json::Value* requiresJson = entry.Find("requires")) {
-                    json::Value condition =
-                        Sub(*requiresJson, ownVars ? *ownVars : parentVars, &report.unresolvedVariables);
+                    json::Value condition = SubCondition(*requiresJson, ownVars ? *ownVars : parentVars);
                     if (condition.IsString() && UsesBindings(condition.StringOrEmpty())) {
                         json::Value result;
                         if (EvaluateScreenCondition(condition.StringOrEmpty(), result)) {
@@ -776,6 +775,15 @@ class Builder {
         return SubstituteImpl(value, VarScope{vars, &globals}, unresolved, 0);
     }
 
+    json::Value SubCondition(const json::Value& value, const Scope& vars) const {
+        // A requires clause can group just one operand, e.g. "($title = 'Menu') and $desktop_screen".
+        // Group the whole condition before substitution so string variables stay quoted.
+        const auto& text = value.StringOrEmpty();
+        if (!value.IsLiteralString() && text.contains('(') && !IsExpression(text) && CompileExpression(text))
+            return Sub(json::Value("(" + text + ")"), vars, &report.unresolvedVariables);
+        return Sub(value, vars, &report.unresolvedVariables);
+    }
+
     void AssignVariable(Scope& vars, const std::string& rawName, const json::Value& value,
                         std::unordered_set<std::string>* chainDefaults = nullptr) {
         const size_t bar = rawName.find('|');
@@ -884,7 +892,7 @@ class Builder {
                     const auto* requiresValue = entry.Find("requires");
                     if (!requiresValue)
                         continue;
-                    auto condition = Sub(*requiresValue, local, &report.unresolvedVariables);
+                    auto condition = SubCondition(*requiresValue, local);
                     if (condition.IsString() && IsExpression(condition.StringOrEmpty())) {
                         json::Value result;
                         if (!EvalExpression(condition.StringOrEmpty(), {}, result))

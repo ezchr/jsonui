@@ -46,6 +46,12 @@ int main() {
         "fitted_page@shop.page":{"$box":"shop.fitted"},
         "full_page@shop.page":{"$box":"shop.full"},
         "own_rule_page@shop.page":{"$box":"shop.own_rule"},
+        "routes":{"type":"panel","$title|default":"Other","$route":"regular",
+            "variables":[
+                {"requires":"(not (($title - 'marker') = $title)) and $desktop_screen","$route":"desktop"},
+                {"requires":"(not (($title - 'marker') = $title)) and $pocket_screen","$route":"pocket"}],
+            "controls":[{"selected":{"type":"label","text":"$route","localize":false}}]},
+        "marked":{"type":"panel","$title":"Player's marker","controls":[{"menu@shop.routes":{}}]},
 
         "notice":{"type":"panel","$kind|default":"","$marker":"('%' + $kind + '%')",
             "controls":[{"mark":{"type":"label","text":"$marker","localize":false}}]},
@@ -112,6 +118,12 @@ int main() {
     CHECK(find(fitted, "cards").bounds.height == 100);
     CHECK(find(layout("shop.full_page"), "box").bounds.height == 180);
     CHECK(find(layout("shop.own_rule_page"), "box").bounds.height == 180);
+
+    auto menu = ctx.create_document(pack, "shop.marked");
+    CHECK(find(menu.layout(view), "selected").text == "desktop");
+    menu.set_ui_profile(ui_profile::pocket);
+    CHECK(find(menu.layout(view), "selected").text == "pocket");
+    CHECK(find(layout("shop.routes"), "selected").text == "regular");
 
     auto rows = ctx.create_document(pack, "shop.rows");
     rows.set_collection("goods", {{{"#label", value("zero")}}, {{"#label", value("one")}}, {{"#label", value("")}}});
