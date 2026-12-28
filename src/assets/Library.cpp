@@ -885,6 +885,17 @@ void UiLibrary::LoadNamespace(const std::string& nsName, Namespace& ns,
                     existing->second = &member.second;
                 else
                     list.emplace_back(rest, &member.second);
+                // The builder merges the properties of the patch, but array edits need the control they edit.
+                const auto* edits = member.second.Find("modifications");
+                const auto parent = ns.defs.find(name.substr(0, slash));
+                if (edits && edits->IsArray() && parent != ns.defs.end()) {
+                    json::Value patched = *parent->second.json;
+                    if (auto* target = FindNestedControl(patched, rest)) {
+                        ApplyModifications(*target, *edits);
+                        documents.push_back(std::move(patched));
+                        parent->second.json = &documents.back();
+                    }
+                }
                 continue;
             }
 

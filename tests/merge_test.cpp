@@ -187,6 +187,28 @@ int main() {
     CHECK(tileScreen->children[3]->props.Find("texture")->StringOr("") == "textures/probe/middle_atlas");
     CHECK(tileScreen->children[4]->props.Find("texture")->StringOr("") == "textures/probe/middle_atlas");
 
+    std::ofstream(dir / "base/notice.json") << R"({
+        "namespace":"notice",
+        "message":{"type":"panel","controls":[{"frame":{"type":"panel","controls":[
+            {"caption":{"type":"label","text":"base","bindings":[{"binding_name":"#base"}]}}]}}]}
+    })";
+    std::ofstream(dir / "overlay/notice.json") << R"({
+        "namespace":"notice",
+        "message/frame/caption":{"text":"patched","modifications":[
+            {"array_name":"bindings","operation":"insert_back","value":{"binding_name":"#added"}}
+        ]}
+    })";
+    jsonui::engine::UiLibrary notices;
+    notices.SetRoots({(dir / "overlay").string(), (dir / "base").string()});
+    CHECK(notices.Scan());
+    jsonui::engine::BuildReport noticeReport;
+    const auto notice = jsonui::engine::BuildTree(notices, "notice.message", {}, noticeReport);
+    CHECK(notice);
+    const auto& noticeCaption = *notice->children[0]->children[0];
+    CHECK(noticeCaption.props.Find("text")->StringOr("") == "patched");
+    CHECK(noticeCaption.bindings.size() == 2 &&
+          noticeCaption.bindings[1].Find("binding_name")->StringOr("") == "#added");
+
     for (const auto* pack : {"base", "overlay", "top"})
         fs::create_directories(dir / pack / "ui");
     std::ofstream(dir / "base/ui/_ui_defs.json") << R"({"ui_defs":["ui/nested.json","ui/earlier.json"]})";

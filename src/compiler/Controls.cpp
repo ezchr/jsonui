@@ -397,12 +397,13 @@ class Builder {
 
         std::unordered_map<std::string, std::vector<std::pair<std::string, const json::Value*>>> childPatches;
         const auto routePatch = [&](const std::string& rel, const json::Value* patch) {
-            const size_t slash = rel.find('/');
-            if (slash == std::string::npos) {
+            if (rel.empty()) {
                 layers.push_back(patch);
                 return;
             }
-            childPatches[rel.substr(0, slash)].emplace_back(rel.substr(slash + 1), patch);
+            const size_t slash = rel.find('/');
+            childPatches[rel.substr(0, slash)].emplace_back(
+                slash == std::string::npos ? std::string() : rel.substr(slash + 1), patch);
         };
         if (pending)
             for (const auto& entry : *pending)
