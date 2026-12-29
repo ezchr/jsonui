@@ -1082,7 +1082,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
             }
             auto tmpl = entry.second;
             if (entry.deferred && specialization && services.specializedFactoryTemplate) {
-                Volatile("specialized factory template");
+                // Factory reads already compare item.vars via SameItems, and outer $variable
+                // reads are guarded by memo.vars; re-specializing here is deterministic.
                 tmpl = services.specializedFactoryTemplate(*entry.deferred, *specialization);
                 if (tmpl)
                     factoryVariants.push_back(tmpl);
