@@ -1549,9 +1549,11 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
     }
     if (style.editing)
         out.width = std::max(out.width, 1.f);
+    // A bitmap font's glyph cell is in the middle of its line (see Evaluator::FirstLineBox).
+    const float rise = fm.first_line > 0 ? 0.f : std::max(0.f, (fm.wrap_height - first) * .5f) * style.size;
     out.line_step = step;
     out.first_line = box;
-    out.height = box + step * static_cast<float>(lines.size() - 1);
+    out.height = box + step * static_cast<float>(lines.size() - 1) + 2 * rise;
     if (!geometry)
         return out;
 
@@ -1569,7 +1571,7 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
                                                 : style.align == text_align::right ? 1.f
                                                                                    : 0.f);
             x = std::round(x * gui) / gui;
-            const float y = static_cast<float>(i) * step;
+            const float y = static_cast<float>(i) * step + rise;
             edit_line* edit = nullptr;
             if (style.editing && !shadow) {
                 edit = &out.edit_lines.emplace_back();
