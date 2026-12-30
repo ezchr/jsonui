@@ -181,12 +181,13 @@ float Evaluator::LineHeight(float scale, FontKind font) const {
     return 9.0f * scale;
 }
 
-// Bedrock lays text out in lines of wrap_height units (10 for the bitmap font) and gives the
-// first line a box of 8 units (the glyph cell); line_padding is added to both. Glyphs are
-// drawn from the top of each line. Outline fonts use their glyph cell as the box.
+// Bedrock lays text out in lines of wrap_height units (10 for the bitmap font), each with its
+// 8 unit glyph cell in the middle: a label sized to its text is n lines of 10 high (as captured
+// from the game: what follows a top anchored label in a stack is 2 units lower than with 10n - 2,
+// its letters 1 unit). line_padding is added. Outline fonts use their glyph cell as the box.
 float Evaluator::FirstLineBox(float scale, FontKind font, float padding) const {
     if (font == FontKind::Bitmap)
-        return (8.0f + padding) * scale;
+        return (10.0f + padding) * scale;
     return LineHeight(scale, font) + padding * scale;
 }
 

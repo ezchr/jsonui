@@ -241,7 +241,9 @@ void Evaluator::WrapFinal(LNode& n) {
     const float padding = detail::label_number(n.p, "line_padding", 0.f);
     const float step = LineStep(scale, font, padding), box = FirstLineBox(scale, font, padding);
     std::size_t count = 1;
-    while (count < n.lines.size() && step * static_cast<float>(count) + std::min(step, box) <= n.h)
+    // The last line needs room for its 8 unit glyph cell only, not for its whole box.
+    const float cell = font == FontKind::Bitmap ? box - 2 * scale : box;
+    while (count < n.lines.size() && step * static_cast<float>(count) + std::min(step, cell) <= n.h)
         ++count;
     if (count >= n.lines.size())
         return;
