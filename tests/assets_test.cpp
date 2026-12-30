@@ -223,6 +223,16 @@ int main() {
               pixelImage->rgba[1] == 11 && pixelImage->rgba[2] == 7,
           "Decode an archived texture for the native renderer");
 
+    // A JPEG's size is in its frame header, after the segments before it.
+    const std::string jpeg("\xff\xd8\xff\xe0\x00\x10JFIF\0\1\1\0\0\1\0\1\0\0"
+                           "\xff\xc2\x00\x11\x08\x02\x00\x01\x65\x03\1\x22\0\2\x11\1\3\x11\1",
+                           2 + 18 + 19);
+    fs::create_directories(pixelPack / "textures" / "ui");
+    std::ofstream(pixelPack / "textures/ui/photo.jpg", std::ios::binary) << jpeg;
+    rasterAssets.invalidate();
+    const auto photo = rasterAssets.texture("textures/ui/photo");
+    check(photo && photo->width == 357 && photo->height == 512, "Size a JPEG texture named without its extension");
+
     f.write("base/ui/filesystem.json", R"({
         "namespace":"filesystem",
         "page":{"type":"screen","controls":[

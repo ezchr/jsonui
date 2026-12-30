@@ -130,6 +130,23 @@ std::pair<int, int> image_size(std::string_view header, const fs::path& name) {
         if (w && h && w <= 16384 && h <= 16384)
             return {w, h};
     }
+    if (header.size() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+        // JPEG: the segments up to the frame header (SOF0..SOF15 without DHT, JPG and DAC).
+        for (size_t at = 2; at + 9 <= header.size() && bytes[at] == 0xFF;) {
+            const int marker = bytes[at + 1];
+            if (marker == 0xFF) {
+                ++at;
+                continue;
+            }
+            if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                const int h = bytes[at + 5] << 8 | bytes[at + 6], w = bytes[at + 7] << 8 | bytes[at + 8];
+                if (w && h && w <= 16384 && h <= 16384)
+                    return {w, h};
+                break;
+            }
+            at += 2 + (size_t(bytes[at + 2]) << 8 | bytes[at + 3]);
+        }
+    }
     return {};
 }
 }
@@ -250,8 +267,10 @@ std::optional<texture_asset> assets::texture(std::string_view ref, std::string_v
         const auto find = [&](const fs::path& root, const fs::path& relative) {
             if (const auto path = safe_file(root, relative)) {
                 std::ifstream in(*path, std::ios::binary);
-                std::array<char, 24> header;
-                in.read(header.data(), header.size());
+                // A JPEG's size stands after its other segments (previews, profiles).
+                const bool jpeg = fold_ascii(path->extension().string()).starts_with(".jp");
+                std::string header(jpeg ? 256 * 1024 : 24, '\0');
+                in.read(header.data(), static_cast<std::streamsize>(header.size()));
                 auto [w, h] = image_size({header.data(), static_cast<size_t>(in.gcount())}, relative);
                 result = texture_asset{*path, w, h, {}, relative.generic_string()};
             } else {
@@ -267,7 +286,8 @@ std::optional<texture_asset> assets::texture(std::string_view ref, std::string_v
             if (path.has_extension())
                 return find(root, path);
             const auto location = path.generic_string();
-            return find(root, location + ".png") || find(root, location + ".tga");
+            return find(root, location + ".png") || find(root, location + ".tga") ||
+                   find(root, location + ".jpg") || find(root, location + ".jpeg");
         };
         for (const auto& root : roots_for(file_system)) {
             // A legacy replacement must come from a pack ahead of the modern texture.
