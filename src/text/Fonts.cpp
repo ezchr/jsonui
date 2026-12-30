@@ -588,14 +588,25 @@ struct font_system::impl {
     // A letter sheet (default8, ascii_sga) whose .json gives it cells taller than wide
     // ("ascii_character_height" texels, drawn "ascii_character_y_offset" texels off the line's
     // top): 16 columns, as many whole rows as fit, the further cells in <stem>_1, <stem>_2...
-    // Returns the cells as one 16 x 16 sheet and the offset.
+    // Returns the cells as one 16 x 16 sheet and the offset. The .json and the further files count
+    // only next to the sheet: a pack's own default8.png of square cells is not what the game's .json
+    // describes.
     std::optional<std::pair<image, float>> tall_sheet(std::string_view stem, const image& first) const {
-        const auto text = read(std::string(stem) + ".json");
-        if (!text || first.empty() || first.width % static_cast<int>(Grid))
+        auto drawn = find(std::string(stem) + ".png");
+        if (!drawn)
+            drawn = find(std::string(stem) + ".tga");
+        const auto beside = [&](const std::string& name) {
+            auto path = find(name);
+            return path && drawn && path->parent_path() == drawn->parent_path() ? path : std::nullopt;
+        };
+        const auto description = beside(std::string(stem) + ".json");
+        std::string text;
+        if (!description || !file::Read(*description, text) || first.empty() ||
+            first.width % static_cast<int>(Grid))
             return std::nullopt;
         json::Value root;
         std::string error;
-        if (!json::Value::Parse(*text, root, error) || !root.IsObject())
+        if (!json::Value::Parse(text, root, error) || !root.IsObject())
             return std::nullopt;
         const auto* h = root.Find("ascii_character_height");
         const auto* o = root.Find("ascii_character_y_offset");
@@ -616,7 +627,7 @@ struct font_system::impl {
             std::memcpy(out.rgba.data() + static_cast<std::size_t>(row) * cell_h * out.width * 4,
                         sheet.rgba.data(), static_cast<std::size_t>(rows) * cell_h * out.width * 4);
             row += rows;
-            auto path = find(std::string(stem) + "_" + std::to_string(n) + ".png");
+            auto path = beside(std::string(stem) + "_" + std::to_string(n) + ".png");
             if (!path)
                 break;
             auto next = load_image(*path);

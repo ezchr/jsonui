@@ -74,11 +74,33 @@ void tall_sheets() {
     CHECK(page && second.page == first.page);
     CHECK(page->pixel(8, 48 + 2)[3] == 255 && page->pixel(0, 120 + 2)[3] == 255);
 }
+
+// A pack's square sheet above the game's tall one: the game's .json is not about it.
+void square_sheet_over_tall() {
+    const scratch_fonts game, pack;
+    game.sheet("default8.png", 1, 4, 5);
+    std::ofstream(game.root / "font" / "default8.json")
+        << R"({"ascii_character_height":12,"ascii_character_y_offset":-3})";
+    image square{128, 128, std::vector<std::uint8_t>(128 * 128 * 4)};
+    for (int y = 32; y < 39; ++y)
+        for (int x = 8; x < 11; ++x)
+            for (int i = 0; i < 4; ++i)
+                square.rgba[(y * 128 + x) * 4 + i] = 255;
+    CHECK(save_png(pack.root / "font" / "default8.png", square));
+    font_system font;
+    font.set_fallback_directories({game.root});
+    font.load({pack.root, game.root});
+    const auto layout = font.layout("A", text_style{});
+    const auto& a = quad(layout, 0);
+    CHECK(a.src.y == 32 && a.src.height == 8 && a.dst.height == 8);
+    CHECK(layout.width == 4);
+}
 }
 
 int main() {
     try {
         tall_sheets();
+        square_sheet_over_tall();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
