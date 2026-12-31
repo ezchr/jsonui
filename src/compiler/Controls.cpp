@@ -29,11 +29,16 @@ bool IsNameChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
 
+// Packs join words with these. Such a name counts as a whole only when it is defined.
+bool IsNameJoiner(char c) {
+    return c == '-' || c == ':';
+}
+
 // Expression strings have no escape sequences, so a value is quoted with whichever quote it does not
 // contain; text containing both kinds becomes a parenthesized concatenation of safe pieces.
 bool IsVariableName(std::string_view text) {
     return text.size() > 1 && text.front() == '$' && std::all_of(text.begin() + 1, text.end(), [](char c) {
-               return IsNameChar(c) || c == '-';
+               return IsNameChar(c) || IsNameJoiner(c);
            });
 }
 
@@ -233,7 +238,7 @@ json::Value SubstituteImpl(const json::Value& value, const Vs& vars,
                 }
                 return SubstituteImpl(*found, vars, unresolved, depth + 1);
             }
-            if (!s.contains('-')) {
+            if (std::ranges::none_of(s, IsNameJoiner)) {
                 if (unresolved)
                     unresolved->insert(s);
                 return value;
@@ -267,9 +272,9 @@ json::Value SubstituteImpl(const json::Value& value, const Vs& vars,
             while (j < s.size() && IsNameChar(s[j]))
                 j++;
             const json::Value* found = nullptr;
-            if (j < s.size() && s[j] == '-') {
+            if (j < s.size() && IsNameJoiner(s[j])) {
                 size_t end = j + 1;
-                while (end < s.size() && (IsNameChar(s[end]) || s[end] == '-'))
+                while (end < s.size() && (IsNameChar(s[end]) || IsNameJoiner(s[end])))
                     ++end;
                 found = vars.Find(s.substr(i, end - i));
                 if (found)

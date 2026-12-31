@@ -56,6 +56,9 @@ int main() {
         "notice":{"type":"panel","$kind|default":"","$marker":"('%' + $kind + '%')",
             "controls":[{"mark":{"type":"label","text":"$marker","localize":false}}]},
         "news@shop.notice":{"$kind":"news"},
+        "key":{"type":"panel","$pack:1_text":"one","$kind":"news","controls":[
+            {"named":{"type":"label","text":"$pack:1_text","localize":false}},
+            {"joined":{"type":"label","text":"$kind:$kind","localize":false}}]},
         "cell":{"type":"label","text":"#label","localize":false,"collection_index":"$at",
             "bindings":[{"binding_type":"collection","binding_collection_name":"goods","binding_name":"#label"}]},
         "drawer":{"type":"stack_panel","collection_name":"goods","bindings":[
@@ -184,6 +187,10 @@ int main() {
     CHECK(find(timeline, "line").bounds.height == 60 && find(timeline, "bar").bounds.height == 58);
 
     CHECK(find(layout("shop.news"), "mark").text == "%news%");
+
+    const auto key = layout("shop.key");
+    CHECK(find(key, "named").text == "one");
+    CHECK(find(key, "joined").text == "news:news");
 
     const auto toast = layout("shop.toast_page");
     CHECK(find(toast, "toast").bounds.height == 13);
