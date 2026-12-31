@@ -176,7 +176,9 @@ struct Node {
 
 // Marks the branches that a screen can leave out until they show for the first time, and returns how
 // many there are. Menus of servers hold all of their pages at once and show one.
-std::size_t MarkHiddenBranches(Node& root);
+// `unclear` gets the paths of controls whose searches are only known while the screen runs. Only a
+// branch that holds all of them can be marked.
+std::size_t MarkHiddenBranches(Node& root, std::vector<std::string>* unclear = nullptr);
 
 struct BuildReport {
     size_t nodes = 0;

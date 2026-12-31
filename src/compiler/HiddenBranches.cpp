@@ -110,9 +110,12 @@ struct Branches {
 };
 }
 
-std::size_t MarkHiddenBranches(Node& root) {
+std::size_t MarkHiddenBranches(Node& root, std::vector<std::string>* unclear) {
     Branches tree;
     tree.Add(root, kNone);
+    if (unclear)
+        for (const auto index : tree.unknown)
+            unclear->push_back(tree.entries[index].node->path);
     for (const auto& [name, searches] : tree.lookups) {
         const auto found = tree.named.find(name);
         if (found == tree.named.end())

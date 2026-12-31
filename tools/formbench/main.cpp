@@ -6,6 +6,7 @@
 // --chest opens a container menu instead of a form: {"title": "...", "slots": 54, "items": {"6":
 // {"id": "...", "name": "...", "lore": ["..."]}}}, the way servers draw their menus. --opens N
 // opens the screen again N times with an empty cache and prints the median (also for a profiler).
+// --builds N does the same for compiling the screen.
 // --defer leaves out the branches that MarkHiddenBranches finds and compares what shows with the full
 // screen. --radio GROUP=N measures selecting toggle N of a group.
 // UI_DIRs are listed highest priority first (server pack ui/, then vanilla ui/). --anim-tree
@@ -181,7 +182,7 @@ int main(int argc, char** argv) {
     FormData& data = form;
     ChestData chest;
     bool isChest = false;
-    int opens = 0;
+    int opens = 0, builds = 0;
     bool defer = false;
     std::string radioGroup;
     int radioIndex = 0;
@@ -207,7 +208,9 @@ int main(int argc, char** argv) {
                 radioIndex = std::atoi(radioGroup.c_str() + split + 1);
                 radioGroup.resize(split);
             }
-        } else if (arg == "--opens" && i + 1 < argc)
+        } else if (arg == "--builds" && i + 1 < argc)
+            builds = std::atoi(argv[++i]);
+        else if (arg == "--opens" && i + 1 < argc)
             opens = std::atoi(argv[++i]);
         else if (arg == "--chest" && i + 1 < argc) {
             isChest = chest.Load(argv[++i]);
@@ -240,6 +243,17 @@ int main(int argc, char** argv) {
     BuildReport report;
     auto tree = BuildTree(library, rootRef, rootVars, report, true);
     const double build = since(t);
+    if (builds > 0) {
+        std::vector<double> each;
+        for (int i = 0; i < builds; ++i) {
+            BuildReport again;
+            t = Clock::now();
+            const auto other = BuildTree(library, rootRef, rootVars, again, true);
+            each.push_back(since(t));
+        }
+        std::ranges::sort(each);
+        std::printf("build again: median %.2f ms, best %.2f ms\n", each[each.size() / 2], each[0]);
+    }
     if (!tree) {
         std::puts("no tree");
         return 1;
@@ -338,8 +352,11 @@ int main(int argc, char** argv) {
             std::printf("%s: %zu differences\n", step, full && lean ? differences(*full, *lean) : 1);
         };
         t = Clock::now();
-        const auto marked = MarkHiddenBranches(*tree);
-        std::printf("marked %zu branches in %.2f ms\n", marked, since(t));
+        std::vector<std::string> unclear;
+        const auto marked = MarkHiddenBranches(*tree, &unclear);
+        std::printf("marked %zu branches in %.2f ms, %zu unclear searches\n", marked, since(t), unclear.size());
+        for (std::size_t i = 0; i < std::min<std::size_t>(unclear.size(), 12); ++i)
+            std::printf("  %s\n", unclear[i].c_str());
         check("opened");
         for (int step = 1; step <= 90; ++step) {
             fullHost.now = leanHost.now = step / 30.0;
