@@ -178,6 +178,9 @@ struct bitmap_scales {
 struct bitmap_page {
     int page = -1;
     unsigned cell_w = 0, cell_h = 0;
+    // Texels from the line's top to the cell's: letter sheets with tall cells start above it.
+    float top = 0;
+    bool tall = false;
     std::array<float, Cells> advances{}, offsets{};
     std::bitset<Cells> occupied;
 };
@@ -582,6 +585,48 @@ struct font_system::impl {
         return out;
     }
 
+    // A letter sheet (default8, ascii_sga) whose .json gives it cells taller than wide
+    // ("ascii_character_height" texels, drawn "ascii_character_y_offset" texels off the line's
+    // top): 16 columns, as many whole rows as fit, the further cells in <stem>_1, <stem>_2...
+    // Returns the cells as one 16 x 16 sheet and the offset.
+    std::optional<std::pair<image, float>> tall_sheet(std::string_view stem, const image& first) const {
+        const auto text = read(std::string(stem) + ".json");
+        if (!text || first.empty() || first.width % static_cast<int>(Grid))
+            return std::nullopt;
+        json::Value root;
+        std::string error;
+        if (!json::Value::Parse(*text, root, error) || !root.IsObject())
+            return std::nullopt;
+        const auto* h = root.Find("ascii_character_height");
+        const auto* o = root.Find("ascii_character_y_offset");
+        const int cell_w = first.width / static_cast<int>(Grid);
+        const int cell_h = h ? static_cast<int>(h->NumberOr(0)) : 0;
+        if (cell_h <= cell_w || cell_h > 4 * cell_w || first.height < cell_h)
+            return std::nullopt;
+        image out;
+        out.width = first.width;
+        out.height = cell_h * static_cast<int>(Grid);
+        out.rgba.assign(static_cast<std::size_t>(out.width) * out.height * 4, 0);
+        int row = 0;
+        image sheet = first;
+        for (int n = 1; row < static_cast<int>(Grid); ++n) {
+            const int rows = std::min(sheet.height / cell_h, static_cast<int>(Grid) - row);
+            if (rows <= 0 || sheet.width != first.width)
+                break;
+            std::memcpy(out.rgba.data() + static_cast<std::size_t>(row) * cell_h * out.width * 4,
+                        sheet.rgba.data(), static_cast<std::size_t>(rows) * cell_h * out.width * 4);
+            row += rows;
+            auto path = find(std::string(stem) + "_" + std::to_string(n) + ".png");
+            if (!path)
+                break;
+            auto next = load_image(*path);
+            if (!next)
+                break;
+            sheet = std::move(*next);
+        }
+        return std::pair{std::move(out), static_cast<float>(o ? o->NumberOr(0) : 0)};
+    }
+
     static std::optional<unsigned> page_number(std::string_view stem) {
         if (stem.size() < 2)
             return std::nullopt;
@@ -629,9 +674,20 @@ struct font_system::impl {
         }
         std::optional<bitmap_page> page;
         if (img) {
+            float top = 0;
+            bool tall = false;
+            if (name == "default8" || name == "ascii_sga")
+                if (auto sheet = tall_sheet(stem, *img)) {
+                    img = std::move(sheet->first);
+                    top = sheet->second;
+                    tall = true;
+                }
             page = scan(*img, number);
-            if (page)
+            if (page) {
+                page->top = top;
+                page->tall = tall;
                 page->page = add_page(std::move(*img));
+            }
         }
         auto& slot = bitmaps.emplace(std::string(stem), std::move(page)).first->second;
         return slot ? &*slot : nullptr;
@@ -827,9 +883,12 @@ struct font_system::impl {
             return std::nullopt;
         face_glyph g;
         g.x = page->offsets[cell];
-        g.y = icon ? (LayoutSize - static_cast<float>(page->cell_h)) / 2.f : 0;
+        const float texel = LayoutSize / static_cast<float>(page->cell_w);
+        g.y = icon ? (LayoutSize - static_cast<float>(page->cell_h)) / 2.f : page->top * texel;
         g.w = icon ? static_cast<float>(page->cell_w) : LayoutSize;
-        g.h = icon ? static_cast<float>(page->cell_h) : LayoutSize;
+        g.h = icon        ? static_cast<float>(page->cell_h)
+              : page->tall ? static_cast<float>(page->cell_h) * texel
+                           : LayoutSize;
         g.advance = page->advances[cell];
         g.uv = {static_cast<float>((cell % Grid) * page->cell_w),
                 static_cast<float>((cell / Grid) * page->cell_h), static_cast<float>(page->cell_w),
@@ -838,7 +897,7 @@ struct font_system::impl {
         g.occupied = page->occupied.test(cell);
         g.ascii = ascii;
         g.icon = icon;
-        g.smooth_bitmap = page->cell_w > 8 || page->cell_h > 8;
+        g.smooth_bitmap = page->cell_w > 8 || (page->cell_h > 8 && !page->tall);
         return g;
     }
 
