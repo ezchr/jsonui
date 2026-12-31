@@ -274,6 +274,8 @@ int main(int argc, char** argv) {
         const auto s = Clock::now();
         BuildReport r;
         auto node = CompileFactory(library, factory, r);
+        if (node && defer)
+            MarkHiddenBranches(*node);
         factoryMs += since(s);
         ++factoryCalls;
         return node;
@@ -315,6 +317,8 @@ int main(int argc, char** argv) {
         const auto differences = [&](const LNode& full, const LNode& lean) {
             std::size_t count = 0;
             const auto compare = [&](const auto& self, const LNode& a, const LNode& b) -> void {
+                if (!a.visible && !b.visible)
+                    return;
                 if (a.visible != b.visible || a.id != b.id || a.ax != b.ax || a.ay != b.ay || a.w != b.w ||
                     a.h != b.h || a.text != b.text || a.layer != b.layer || a.alpha != b.alpha) {
                     if (count++ < 5)
@@ -323,8 +327,6 @@ int main(int argc, char** argv) {
                                     b.w, b.h, b.text.c_str());
                     return;
                 }
-                if (!a.visible)
-                    return;
                 if (a.kids.size() != b.kids.size()) {
                     std::printf("  differs: %s has %zu children, then %zu\n", a.instanceKey.c_str(),
                                 a.kids.size(), b.kids.size());
@@ -344,7 +346,12 @@ int main(int argc, char** argv) {
         BuildReport again;
         const auto plain = BuildTree(library, rootRef, rootVars, again, true);
         AnimHost fullHost, leanHost;
-        const auto fullServices = fill(services, fullHost), leanServices = fill(services, leanHost);
+        auto fullServices = fill(services, fullHost);
+        const auto leanServices = fill(services, leanHost);
+        fullServices.factoryTemplate = [&](DeferredFactory& factory) {
+            BuildReport r;
+            return CompileFactory(library, factory, r);
+        };
         EvaluationCache fullCache, leanCache;
         const auto check = [&](const char* step) {
             const auto* full = EvaluateTree(*plain, host, fullServices, fullCache, w, h);
