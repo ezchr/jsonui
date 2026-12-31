@@ -61,6 +61,8 @@ struct Branches {
 
     // The controls of a template appear where its factory is.
     void AddTemplate(const Node& node, std::size_t at) {
+        if (auto& places = named[node.name]; places.empty() || places.back() != at)
+            places.push_back(at);
         AddLookups(node, at, false);
         for (const auto& child : node.children)
             AddTemplate(*child, at);
