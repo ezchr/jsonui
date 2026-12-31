@@ -1,0 +1,19 @@
+name: Mac tools
+on:
+  push:
+    branches: [work/open-speed]
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ninja
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O3 -DNDEBUG -gline-tables-only" -DJSONUI_BUILD_TESTS=OFF
+      - run: cmake --build build --target jsonui-formbench jsonui-bench jsonui-render
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: |
+            build/jsonui-formbench
+            build/jsonui-bench
+            build/jsonui-render

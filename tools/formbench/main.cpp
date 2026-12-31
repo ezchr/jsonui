@@ -1,8 +1,11 @@
 // jsonui-formbench: a server form evaluated the way a game client hosts it at the engine level
 // (UiLibrary + BuildTree + EvaluationCache), to measure the first-open cost and idle frames.
 //
-//   jsonui-formbench [--anim-tree] [--title T] [--buttons N] [--frames N] UI_DIR...
+//   jsonui-formbench [--anim-tree] [--title T] [--buttons N] [--frames N] [--chest FILE] [--opens N] UI_DIR...
 //
+// --chest opens a container menu instead of a form: {"title": "...", "slots": 54, "items": {"6":
+// {"id": "...", "name": "...", "lore": ["..."]}}}, the way servers draw their menus. --opens N
+// opens the screen again N times with an empty cache and prints the median (also for a profiler).
 // UI_DIRs are listed highest priority first (server pack ui/, then vanilla ui/). --anim-tree
 // resolves animation references by compiling a tree per reference (as some hosts do) instead of
 // reading the definition.
@@ -12,6 +15,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -92,12 +97,89 @@ struct FormData final : UiData {
         return result;
     }
 };
+
+struct ChestData final : UiData {
+    struct Item {
+        std::string id, hover;
+    };
+    std::string title;
+    std::vector<Item> items;
+    bool Load(const char* path) {
+        std::ifstream in(path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        json::Value root;
+        std::string error;
+        if (!json::Value::Parse(text, root, error) || !root.IsObject())
+            return false;
+        const auto word = [](const json::Value& object, const char* key) {
+            const auto* value = object.Find(key);
+            return value ? value->StringOr("") : std::string();
+        };
+        title = word(root, "title");
+        const auto* slots = root.Find("slots");
+        items.resize(slots ? static_cast<std::size_t>(slots->NumberOr(27)) : 27);
+        if (const auto* list = root.Find("items"))
+            for (const auto& [slot, value] : list->ObjectOrEmpty()) {
+                const auto index = static_cast<std::size_t>(std::atoi(slot.c_str()));
+                if (index >= items.size())
+                    continue;
+                items[index] = {word(value, "id"), word(value, "name")};
+                if (const auto* lore = value.Find("lore"))
+                    for (const auto& line : lore->ArrayOrEmpty())
+                        items[index].hover += "\n" + line.StringOr("");
+            }
+        return true;
+    }
+    bool Global(const std::string&, json::Value&) const override {
+        return false;
+    }
+    int CollectionSize(const std::string& c) const override {
+        return c == "container_items"       ? static_cast<int>(items.size())
+               : c == "inventory_items"     ? 27
+               : c == "hotbar_items"        ? 9
+               : c == "combined_hotbar_and_inventory_items" ? 36
+                                            : 0;
+    }
+    bool CollectionValue(const std::string& c, int i, const std::string& b, json::Value& out) const override {
+        if (i < 0 || i >= CollectionSize(c))
+            return false;
+        const Item none;
+        const Item& item = c == "container_items" ? items[static_cast<std::size_t>(i)] : none;
+        const bool empty = item.hover.empty();
+        if (b == "#hover_text")
+            out = json::Value(item.hover);
+        else if (b == "#item_id_aux" || b == "#item_renderer_data")
+            out = json::Value(empty ? 0.0 : 1.0);
+        else if (b == "#show_item")
+            out = json::Value(!empty);
+        else if (b == "#inventory_stack_count")
+            out = json::Value(std::string());
+        else if (b == "#stack_count_visible" || b == "#item_durability_visible" || b == "#item_storage_visible" ||
+                 b == "#inactive_item" || b == "#slot_selected" || b == "#is_selected_slot" ||
+                 b == "#is_item_locked" || b == "#item_lock_cell_image_visible")
+            out = json::Value(false);
+        else if (b == "#item_durability_total_amount" || b == "#item_durability_current_amount" ||
+                 b == "#item_storage_total_amount" || b == "#item_storage_current_amount" ||
+                 b == "#container_item_background" || b == "#container_item_modifier")
+            out = json::Value(0.0);
+        else
+            return false;
+        return true;
+    }
+    std::vector<FactoryItem> Factory(const std::string&) const override {
+        return {};
+    }
+};
 } // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> roots;
     bool animTree = false;
-    FormData data;
+    FormData form;
+    FormData& data = form;
+    ChestData chest;
+    bool isChest = false;
+    int opens = 0;
     data.title = "Form";
     data.content = "Choose an option below.";
     int frames = 120;
@@ -112,7 +194,12 @@ int main(int argc, char** argv) {
             data.buttons = std::atoi(argv[++i]);
         else if (arg == "--root" && i + 1 < argc)
             rootRef = argv[++i];
-        else if (arg == "--frames" && i + 1 < argc)
+        else if (arg == "--opens" && i + 1 < argc)
+            opens = std::atoi(argv[++i]);
+        else if (arg == "--chest" && i + 1 < argc) {
+            isChest = chest.Load(argv[++i]);
+            rootRef = "chest.small_chest_screen";
+        } else if (arg == "--frames" && i + 1 < argc)
             frames = std::atoi(argv[++i]);
         else
             roots.push_back(arg);
@@ -123,6 +210,11 @@ int main(int argc, char** argv) {
                   {"$is_holographic", json::Value(false)}};
     if (std::getenv("FORMBENCH_NO_LOADING_BARS"))
         rootVars.emplace("$use_loading_bars", json::Value(false));
+    if (isChest) {
+        rootVars["$container_title"] = json::Value(chest.title);
+        rootVars["$localize_title"] = json::Value(false);
+    }
+    const UiData& host = isChest ? static_cast<const UiData&>(chest) : form;
     UiLibrary library;
     auto t = Clock::now();
     library.SetRoots(roots);
@@ -190,13 +282,27 @@ int main(int argc, char** argv) {
     EvaluationCache cache;
     const float w = 427, h = 240;
     t = Clock::now();
-    const LNode* root = EvaluateTree(*tree, data, services, cache, w, h);
+    const LNode* root = EvaluateTree(*tree, host, services, cache, w, h);
     const double first = since(t);
     std::printf("scan %.1f ms, build %.1f ms (%zu nodes), first evaluate %.1f ms (factories %d: %.1f ms, "
                 "anim defs %d calls %d compiled: %.1f ms), root %s\n",
                 scan, build, report.nodes, first, factoryCalls, factoryMs, animCalls, animMisses, animMs,
                 root ? "ok" : "null");
     std::vector<double> times;
+    for (int i = 0; i < opens; ++i) {
+        EvaluationCache fresh;
+        AnimHost restarted;
+        services.anim = &restarted;
+        t = Clock::now();
+        EvaluateTree(*tree, host, services, fresh, w, h);
+        times.push_back(since(t));
+    }
+    if (opens > 0) {
+        std::ranges::sort(times);
+        std::printf("open again: median %.2f ms, best %.2f ms\n", times[times.size() / 2], times[0]);
+        times.clear();
+        services.anim = &anim;
+    }
     std::size_t rebuilt = 0;
     const auto count = [](const auto& self, const LNode& n) -> std::size_t {
         std::size_t total = 1;
@@ -209,7 +315,7 @@ int main(int argc, char** argv) {
         anim.now += 1.0 / 60;
         cache.collectVolatileReasons = i == frames - 1;
         t = Clock::now();
-        const LNode* result = EvaluateTree(*tree, data, services, cache, w, h);
+        const LNode* result = EvaluateTree(*tree, host, services, cache, w, h);
         times.push_back(since(t));
         // Rebuilt = controls in the tree that were not moved over from the previous one.
         nodes = result ? count(count, *result) : 0;
