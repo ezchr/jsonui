@@ -87,6 +87,30 @@ int main() {
     seedCatalog.set_ui_profile(ui_profile::classic);
     CHECK(paths(seedCatalog.layout(view), "sheet").size() == 2);
 
+    value smallTextDocument;
+    CHECK(value::Parse(R"({
+        "namespace":"small_text",
+        "full":{"type":"screen","controls":[{"text":{"type":"label","text":"tfl","size":[60,12]}}]},
+        "half":{"type":"screen","controls":[{"text":{"type":"label","text":"tfl","size":[60,12],"font_scale_factor":0.5}}]}
+    })",
+                       smallTextDocument, gridError));
+    renderer textRenderer(ctx.resources(), ctx.fonts());
+    // Half-size strokes share pixels, so filtering them gives blends that full-size text does not have.
+    const auto colours = [&](std::string_view page) {
+        auto label = ctx.create_document(smallTextDocument, page);
+        render_options options;
+        options.gui_scale = 2; // the built-in sheet's 16-texel cells at full size, pixel for pixel
+        options.clear = 0xff000000;
+        const auto drawn = textRenderer.render(label.layout(view), options);
+        std::unordered_set<std::uint32_t> seen;
+        for (std::size_t i = 0; i < drawn.rgba.size(); i += 4)
+            seen.insert(drawn.rgba[i] | drawn.rgba[i + 1] << 8 | drawn.rgba[i + 2] << 16);
+        return seen;
+    };
+    const auto fullSize = colours("small_text.full");
+    CHECK(fullSize.size() == 2);
+    CHECK(std::ranges::any_of(colours("small_text.half"), [&](auto c) { return !fullSize.contains(c); }));
+
     value editionDocument;
     CHECK(value::Parse(R"JSON({
         "namespace":"studio_noticeboard",
