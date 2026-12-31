@@ -25,7 +25,8 @@ struct Branches {
     std::vector<Entry> entries;
     std::unordered_map<std::string_view, std::vector<std::size_t>> named;
     std::unordered_map<std::string, std::vector<Lookup>> lookups;
-    std::vector<std::size_t> unknown; // search for a name that is only known while the screen runs
+    std::vector<std::size_t> unknown;    // search for a name that is only known while the screen runs
+    std::vector<std::size_t> uncompiled; // factories whose templates are compiled when they are needed
 
     static bool Fixed(const std::string& text) {
         return !IsExpression(text) && text.find_first_of("$#") == std::string::npos;
@@ -73,6 +74,8 @@ struct Branches {
         for (const auto& control : node.factoryControls)
             if (control.second)
                 AddTemplate(*control.second, at);
+            else if (uncompiled.empty() || uncompiled.back() != at)
+                uncompiled.push_back(at);
     }
 
     static bool NumbersItself(const Node& node) {
@@ -91,10 +94,12 @@ struct Branches {
         if (node.gridTemplate)
             Add(*node.gridTemplate, index);
         entries[index].end = entries.size();
-        // Radio toggles count the ones before them, and a factory can fill its parent.
-        if (NumbersItself(node) || !node.factoryControls.empty())
-            for (auto at = index; at != kNone && !entries[at].open; at = entries[at].parent)
+        // Radio toggles count the ones before them.
+        if (NumbersItself(node))
+            for (auto at = index; at != kNone; at = entries[at].parent)
                 entries[at].open = true;
+        // A factory can fill its parent, which may show while the factory does not.
+        entries[index].open |= !node.factoryControls.empty();
     }
 
     bool Holds(std::size_t branch, std::size_t index) const {
@@ -117,9 +122,8 @@ std::size_t MarkHiddenBranches(Node& root, std::vector<std::string>* unclear) {
             unclear->push_back(tree.entries[index].node->path);
     for (const auto& [name, searches] : tree.lookups) {
         const auto found = tree.named.find(name);
-        if (found == tree.named.end())
-            continue;
-        const auto& targets = found->second;
+        // A name that is nowhere may come from a template.
+        const auto& targets = found == tree.named.end() ? tree.uncompiled : found->second;
         // Searches of the whole tree need the branches that do not hold all of them.
         std::size_t first = kNone, last = 0;
         for (const auto& search : searches) {
@@ -144,7 +148,8 @@ std::size_t MarkHiddenBranches(Node& root, std::vector<std::string>* unclear) {
             ? std::pair(kNone, kNone)
             : std::pair(*std::ranges::min_element(tree.unknown), *std::ranges::max_element(tree.unknown));
     std::size_t marked = 0;
-    for (std::size_t i = 0; i < tree.entries.size(); ++i) {
+    // Who uses the tree may read its root.
+    for (std::size_t i = 1; i < tree.entries.size(); ++i) {
         const auto& entry = tree.entries[i];
         entry.node->deferHidden =
             !entry.open && entry.end - i > 1 &&
