@@ -146,6 +146,9 @@ struct AnimHost {
     KeySet activeWidgetArtwork;
     KeyViews liveInstances;
     KeyViews evaluatedAnimationOwners;
+    // Branches marked by MarkHiddenBranches that showed since the screen opened, by the hash of their
+    // key. They are built from then on, so their animations and toggles go on when they hide again.
+    std::unordered_set<std::size_t> shownBranches;
     std::deque<std::string> liveStorage; // keys of live controls that were not kept in the tree
     std::unordered_map<std::string, double> events;
     std::unordered_map<std::string, uint64_t> eventSerials;
@@ -212,6 +215,7 @@ struct AnimHost {
         eventSerials.clear();
         activeWidgetArtwork.clear();
         notifications = {};
+        shownBranches.clear();
         ++bindingRecChanges;
         for (auto& [key, record] : bindingRecs) {
             record.value = {};

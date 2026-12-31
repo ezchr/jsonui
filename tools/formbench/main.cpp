@@ -6,6 +6,8 @@
 // --chest opens a container menu instead of a form: {"title": "...", "slots": 54, "items": {"6":
 // {"id": "...", "name": "...", "lore": ["..."]}}}, the way servers draw their menus. --opens N
 // opens the screen again N times with an empty cache and prints the median (also for a profiler).
+// --defer leaves out the branches that MarkHiddenBranches finds and compares what shows with the full
+// screen. --radio GROUP=N measures selecting toggle N of a group.
 // UI_DIRs are listed highest priority first (server pack ui/, then vanilla ui/). --anim-tree
 // resolves animation references by compiling a tree per reference (as some hosts do) instead of
 // reading the definition.
@@ -180,6 +182,9 @@ int main(int argc, char** argv) {
     ChestData chest;
     bool isChest = false;
     int opens = 0;
+    bool defer = false;
+    std::string radioGroup;
+    int radioIndex = 0;
     data.title = "Form";
     data.content = "Choose an option below.";
     int frames = 120;
@@ -194,7 +199,15 @@ int main(int argc, char** argv) {
             data.buttons = std::atoi(argv[++i]);
         else if (arg == "--root" && i + 1 < argc)
             rootRef = argv[++i];
-        else if (arg == "--opens" && i + 1 < argc)
+        else if (arg == "--defer")
+            defer = true;
+        else if (arg == "--radio" && i + 1 < argc) {
+            radioGroup = argv[++i];
+            if (const auto split = radioGroup.find('='); split != std::string::npos) {
+                radioIndex = std::atoi(radioGroup.c_str() + split + 1);
+                radioGroup.resize(split);
+            }
+        } else if (arg == "--opens" && i + 1 < argc)
             opens = std::atoi(argv[++i]);
         else if (arg == "--chest" && i + 1 < argc) {
             isChest = chest.Load(argv[++i]);
@@ -234,7 +247,8 @@ int main(int argc, char** argv) {
     AnimHost anim;
     UiServices services;
     services.anim = &anim;
-    services.hostWidgetAnimationState = true;
+    services.hostWidgetPresentation = true;
+    services.hostWidgetAnimationState = !isChest;
     services.textWidth = [](const std::string& text, float scale, FontKind) {
         return static_cast<float>(text.size()) * 6.f * scale;
     };
@@ -279,8 +293,68 @@ int main(int argc, char** argv) {
         animMs += since(s);
         return result;
     };
-    EvaluationCache cache;
+    std::unordered_map<std::string, int> radio;
+    services.radioSelection = &radio;
+    services.cacheHostReads = true;
     const float w = 427, h = 240;
+    if (defer) {
+        const auto differences = [&](const LNode& full, const LNode& lean) {
+            std::size_t count = 0;
+            const auto compare = [&](const auto& self, const LNode& a, const LNode& b) -> void {
+                if (a.visible != b.visible || a.id != b.id || a.ax != b.ax || a.ay != b.ay || a.w != b.w ||
+                    a.h != b.h || a.text != b.text || a.layer != b.layer || a.alpha != b.alpha) {
+                    if (count++ < 5)
+                        std::printf("  differs: %s (%.1f %.1f %.1f %.1f '%s') (%.1f %.1f %.1f %.1f '%s')\n",
+                                    a.instanceKey.c_str(), a.ax, a.ay, a.w, a.h, a.text.c_str(), b.ax, b.ay,
+                                    b.w, b.h, b.text.c_str());
+                    return;
+                }
+                if (!a.visible)
+                    return;
+                if (a.kids.size() != b.kids.size()) {
+                    std::printf("  differs: %s has %zu children, then %zu\n", a.instanceKey.c_str(),
+                                a.kids.size(), b.kids.size());
+                    ++count;
+                    return;
+                }
+                for (std::size_t i = 0; i < a.kids.size(); ++i)
+                    self(self, *a.kids[i], *b.kids[i]);
+            };
+            compare(compare, full, lean);
+            return count;
+        };
+        const auto fill = [](UiServices from, AnimHost& host) {
+            from.anim = &host;
+            return from;
+        };
+        BuildReport again;
+        const auto plain = BuildTree(library, rootRef, rootVars, again, true);
+        AnimHost fullHost, leanHost;
+        const auto fullServices = fill(services, fullHost), leanServices = fill(services, leanHost);
+        EvaluationCache fullCache, leanCache;
+        const auto check = [&](const char* step) {
+            const auto* full = EvaluateTree(*plain, host, fullServices, fullCache, w, h);
+            const auto* lean = EvaluateTree(*tree, host, leanServices, leanCache, w, h);
+            std::printf("%s: %zu differences\n", step, full && lean ? differences(*full, *lean) : 1);
+        };
+        t = Clock::now();
+        const auto marked = MarkHiddenBranches(*tree);
+        std::printf("marked %zu branches in %.2f ms\n", marked, since(t));
+        check("opened");
+        for (int step = 1; step <= 90; ++step) {
+            fullHost.now = leanHost.now = step / 30.0;
+            if (step == 90)
+                check("after three seconds");
+        }
+        if (!radioGroup.empty()) {
+            radio[radioGroup] = radioIndex;
+            check("another tab");
+            radio[radioGroup] = 0;
+            check("the first tab again");
+            radio.clear();
+        }
+    }
+    EvaluationCache cache;
     t = Clock::now();
     const LNode* root = EvaluateTree(*tree, host, services, cache, w, h);
     const double first = since(t);
@@ -303,6 +377,19 @@ int main(int argc, char** argv) {
         times.clear();
         services.anim = &anim;
     }
+    if (!radioGroup.empty()) {
+        EvaluationCache fresh;
+        EvaluateTree(*tree, host, services, fresh, w, h);
+        radio[radioGroup] = radioIndex;
+        t = Clock::now();
+        EvaluateTree(*tree, host, services, fresh, w, h);
+        const double shown = since(t);
+        radio[radioGroup] = 0;
+        t = Clock::now();
+        EvaluateTree(*tree, host, services, fresh, w, h);
+        std::printf("select toggle %d: %.2f ms, back: %.2f ms\n", radioIndex, shown, since(t));
+        radio.clear();
+    }
     std::size_t rebuilt = 0;
     const auto count = [](const auto& self, const LNode& n) -> std::size_t {
         std::size_t total = 1;
@@ -323,14 +410,24 @@ int main(int argc, char** argv) {
             rebuilt += nodes - std::min(nodes, cache.reusedControls);
     }
     std::ranges::sort(times);
+    std::size_t hidden = 0;
+    const auto countHidden = [&](const auto& self, const LNode& n, bool visible) -> void {
+        visible = visible && n.visible;
+        hidden += !visible;
+        for (const auto& kid : n.kids)
+            self(self, *kid, visible);
+    };
+    if (cache.Tree())
+        countHidden(countHidden, *cache.Tree(), true);
+    std::printf("%zu of the controls are hidden\n", hidden);
     std::printf("frames: median %.3f ms, p90 %.3f ms; tree %zu controls, settled rebuilt/frame %.1f\n",
                 times[times.size() / 2], times[times.size() * 9 / 10], nodes,
                 static_cast<double>(rebuilt) / (frames - frames / 2));
-    return 0;
     if (!cache.volatileReasons.empty()) {
         std::printf("volatile:");
         for (const auto& [why, n] : cache.volatileReasons)
             std::printf(" [%s: %zu]", why.c_str(), n);
         std::printf("\n");
     }
+    return 0;
 }

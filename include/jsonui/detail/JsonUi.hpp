@@ -161,6 +161,8 @@ struct Node {
     bool hasBindingPlan = false;
     // Set by a form host only on independent, title-selected panels.
     bool deferDisabledPanel = false;
+    // Set by MarkHiddenBranches: nothing outside the branch notices that it is missing.
+    bool deferHidden = false;
     std::vector<std::size_t> childBindingOrder, propertyBindingOrder;
 
     std::vector<json::Value> conditionalVariables;
@@ -171,6 +173,10 @@ struct Node {
     std::string type;
     std::string ns;
 };
+
+// Marks the branches that a screen can leave out until they show for the first time, and returns how
+// many there are. Menus of servers hold all of their pages at once and show one.
+std::size_t MarkHiddenBranches(Node& root);
 
 struct BuildReport {
     size_t nodes = 0;

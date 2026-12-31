@@ -11,6 +11,7 @@ add_library(jsonui STATIC
     src/api/Context.cpp
     src/api/Platform.cpp
     src/compiler/Controls.cpp
+    src/compiler/HiddenBranches.cpp
     src/expressions/Expression.cpp
     src/assets/Library.cpp
     src/assets/Assets.cpp
