@@ -68,12 +68,11 @@ struct Branches {
         AddFactory(node, at);
     }
 
+    // Templates that are compiled later, like the popups of every container, search in themselves.
     void AddFactory(const Node& node, std::size_t at) {
         for (const auto& control : node.factoryControls)
             if (control.second)
                 AddTemplate(*control.second, at);
-            else
-                unknown.push_back(at);
     }
 
     static bool NumbersItself(const Node& node) {
