@@ -662,7 +662,7 @@ void layout_tests() {
     evaluator.Measure(root,200,100,kUnknown,kUnknown,kUnknown,kUnknown,true);
     evaluator.Place(root,0,0);
     assert(near(label.ax,7) && near(label.ay,11));
-    assert(near(label.w,36) && near(label.h,28) && label.lines.size()==3); // game: 8 + 2 x 10
+    assert(near(label.w,36) && near(label.h,30) && label.lines.size()==3); // game: 3 x 10
     assert(label.lines[0]=="alpha" && label.lines[1]=="beta" && label.lines[2]=="gamma");
     label.p.Set("use_anchored_offset",json::Value(true));
     label.bag.Set("#anchored_offset_value_x",json::Value(3));
@@ -677,11 +677,11 @@ void layout_tests() {
     root.measured = label.measured = false;
     evaluator.Measure(root,200,100,kUnknown,kUnknown,kUnknown,kUnknown,true);
     evaluator.Place(root,0,0);
-    assert(label.lines.size()==1 && near(label.h,8)); // game: the 8-unit first-line box
+    assert(label.lines.size()==1 && near(label.h,10)); // game: a 10-unit line
     label.p.Set("line_padding", json::Value(true));
     root.measured = label.measured = false;
     evaluator.Measure(root, 200, 100, kUnknown, kUnknown, kUnknown, kUnknown, true);
-    assert(near(label.h, 9));
+    assert(near(label.h, 11));
     label.p.Set("font_scale_factor", json::Value(false));
     root.measured = label.measured = false;
     evaluator.Measure(root, 200, 100, kUnknown, kUnknown, kUnknown, kUnknown, true);
