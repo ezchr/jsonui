@@ -1531,7 +1531,9 @@ text_layout font_system::layout_impl(std::string_view text, const text_style& st
         }
     }
 
-    const float limit = style.wrap_width > 0 ? style.wrap_width : std::numeric_limits<float>::infinity();
+    // A label sized by its own text is exactly as wide as it, and the widths summed in another
+    // order differ in the last bits: without the slack such a label wraps and loses its end.
+    const float limit = style.wrap_width > 0 ? style.wrap_width + 0.01f : std::numeric_limits<float>::infinity();
     std::vector<line> lines(1);
     for (std::size_t pos = 0; pos < letters.size();) {
         if (letters[pos].code == U'\n') {
