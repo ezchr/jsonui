@@ -8,7 +8,6 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
-#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -130,6 +129,23 @@ class Scope {
         return Lookup(name).value;
     }
 
+    // Copy the nearest binding for each variable. References can point into a
+    // temporary substituted list, and a default must remain overridable.
+    void Snapshot(PageScope& page) const {
+        for (auto* s = this; s; s = s->parent_) {
+            for (const auto& [key, variable] : s->own_)
+                if (page.values.try_emplace(key, *variable.value).second && variable.isDefault)
+                    page.defaults.insert(key);
+            if (s->base_)
+                for (const auto& [key, value] : *s->base_)
+                    page.values.try_emplace(key, value);
+        }
+    }
+
+    // A boundary scope records just the inherited values read while a
+    // template expands, including misses and default checks.
+    std::unordered_set<std::string>* reads = nullptr;
+
     // Set by an assignment that was not a "|default" one, or passed in by the caller.
     bool IsExplicit(const std::string& name) const {
         const auto found = Lookup(name);
@@ -138,12 +154,14 @@ class Scope {
 
     // The value must outlive the scope.
     void Refer(const std::string& name, const json::Value& value, bool isDefault) {
+        names_ |= std::uint64_t{1} << (detail::fast_string_hash{}(name) & 63);
         auto& variable = own_[name];
         variable.value = &value;
         variable.isDefault = isDefault;
     }
 
     void Set(const std::string& name, json::Value value, bool isDefault) {
+        names_ |= std::uint64_t{1} << (detail::fast_string_hash{}(name) & 63);
         auto& variable = own_[name];
         variable.owned = std::move(value);
         variable.value = &variable.owned;
@@ -162,9 +180,13 @@ class Scope {
 
     Found Lookup(const std::string& name) const {
         const detail::hashed_view key(name); // hashed once for the whole chain
+        const auto bit = std::uint64_t{1} << (key.hash & 63);
         for (const Scope* s = this; s; s = s->parent_) {
-            if (const auto it = s->own_.find(key); it != s->own_.end())
-                return it->second;
+            if (s->reads)
+                s->reads->insert(name);
+            if (s->names_ & bit)
+                if (const auto it = s->own_.find(key); it != s->own_.end())
+                    return it->second;
             if (s->base_)
                 if (const auto it = s->base_->find(name); it != s->base_->end())
                     return {&it->second};
@@ -182,6 +204,9 @@ class Scope {
     };
 
     std::unordered_map<std::string, Variable, Hash, detail::hashed_view_equal> own_;
+    // Reject misses through deeply nested templates without probing each map.
+    // Collisions still use the full variable name.
+    std::uint64_t names_ = 0;
     const Vars* base_ = nullptr;
     const Scope* parent_ = nullptr;
 };
@@ -359,6 +384,15 @@ class Builder {
         return BuildTemplate(key, scope, parentPath, depth);
     }
 
+    std::unique_ptr<Node> BuildPage(const DeferredFactory& page) {
+        buildingPage = true;
+        templateNamespace = page.page->templateNamespace;
+        Scope scope(page.page->values);
+        for (const auto& key : page.page->defaults)
+            scope.Refer(key, page.page->values.at(key), true);
+        return Build(page.key, page.page->overrides, page.ns, scope, page.parentPath, page.depth);
+    }
+
     std::unique_ptr<Node>
     Build(const std::string& key, const json::Value& overrides, const std::string& ns, const Scope& parentVars,
           const std::string& parentPath, int depth,
@@ -369,8 +403,21 @@ class Builder {
             return nullptr;
         }
 
+        if (!recording && !pending && !updateTemplateNamespace &&
+            (key.ends_with("@eggwars_shop.eggwars_shop_buy_button_can_afford") ||
+             key.ends_with("@eggwars_shop.eggwars_shop_buy_button_cannot_afford") ||
+             key.ends_with("@cubecraft_game_selector.join_button") ||
+             key.ends_with("@cubecraft_game_selector.favourite_button")))
+            return Repeat(key, overrides, ns, parentVars, parentPath, depth);
+
         std::string resolvedKey = key;
-        if (key.contains('$')) {
+        // Older packs replace the scrolling panel's children directly.
+        // Newer common controls moved the default into scrolling_panel_base,
+        // which that override bypasses. Preserve explicit pack names.
+        if (key.starts_with("$scroll_view_name@cubecraft_scroll.") &&
+            !parentVars.Find("$scroll_view_name") && !globals.contains("$scroll_view_name"))
+            resolvedKey.replace(0, sizeof("$scroll_view_name") - 1, "scroll_view");
+        else if (key.contains('$')) {
             const auto value = Sub(json::Value(key), parentVars, &report.unresolvedVariables);
             if (value.IsString() && !value.StringOrEmpty().empty())
                 resolvedKey = value.StringOrEmpty();
@@ -452,21 +499,26 @@ class Builder {
         std::unordered_set<std::string> chainDefaults;
         std::vector<json::Value> runtimeConditions;
         std::size_t propCount = 0;
+        bool dependent = false, needsRefresh = false;
         // The most derived block wins, and it reads the variables of every layer.
         const json::Value* conditional = nullptr;
         for (const json::Value* layer : layers) {
             if (!layer->IsObject())
                 continue;
+            const bool earlierDependency = dependent;
             propCount += layer->ObjectOrEmpty().size();
             for (const auto& member : layer->ObjectOrEmpty()) {
                 if (member.first.empty() || member.first[0] != '$')
                     continue;
+                // Only a later layer can invalidate an earlier assignment.
+                needsRefresh |= earlierDependency && !member.second.IsNull();
+                dependent |= member.second.IsString() && member.second.StringOrEmpty().contains('$');
                 AssignVariable(writable(), member.first, member.second, &chainDefaults);
             }
             if (const json::Value* own = layer->Find("variables"); own && !own->IsNull())
                 conditional = own;
         }
-        if (layers.size() > 1)
+        if (needsRefresh)
             RefreshDependents(layers, writable, chainDefaults);
         if (conditional) {
             const auto entries = conditional->IsObject()
@@ -514,7 +566,9 @@ class Builder {
         propRefs.reserve(propCount);
         std::vector<const json::Value*> bindingList;
         std::vector<ChildEntry> childList;
-        std::deque<json::Value> substitutedLists;
+        // Each layer replaces the previous list. Keep only the two active
+        // substitutions alive while child entries and bindings borrow them.
+        json::Value substitutedChildren, substitutedBindings;
         for (const json::Value* layer : layers) {
             if (!layer->IsObject())
                 continue;
@@ -527,21 +581,25 @@ class Builder {
                     childList.clear();
 
                     if (member.second.IsString() && !member.second.StringOrEmpty().empty() &&
-                        member.second.StringOrEmpty()[0] == '$')
-                        MergeChildren(childList, substitutedLists.emplace_back(
-                                                     Sub(member.second, vars, &report.unresolvedVariables)));
-                    else
+                        member.second.StringOrEmpty()[0] == '$') {
+                        substitutedChildren = Sub(member.second, vars, &report.unresolvedVariables);
+                        MergeChildren(childList, substitutedChildren);
+                    } else
                         MergeChildren(childList, member.second);
                 } else if (k == "bindings") {
 
                     bindingList.clear();
                     const json::Value* list = &member.second;
-                    if (list->IsString() && !list->StringOrEmpty().empty() && list->StringOrEmpty()[0] == '$')
-                        list = &substitutedLists.emplace_back(
-                            Sub(member.second, vars, &report.unresolvedVariables));
-                    if (list->IsArray())
+                    if (list->IsString() && !list->StringOrEmpty().empty() &&
+                        list->StringOrEmpty()[0] == '$') {
+                        substitutedBindings = Sub(member.second, vars, &report.unresolvedVariables);
+                        list = &substitutedBindings;
+                    }
+                    if (list->IsArray()) {
+                        bindingList.reserve(list->ArrayOrEmpty().size());
                         for (const json::Value& b : list->ArrayOrEmpty())
                             bindingList.push_back(&b);
+                    }
                 } else {
                     auto existing = std::ranges::find_if(propRefs, [&](const auto& p) {
                         return *p.first == k;
@@ -632,6 +690,17 @@ class Builder {
         node->bindingSignatures.reserve(bindingList.size());
         for (const json::Value* b : bindingList) {
             node->bindings.push_back(Sub(*b, vars, &report.unresolvedVariables));
+            // Legacy shop packs omit the last ')' on the red price button.
+            // Repair only that known predicate, leaving arbitrary syntax
+            // errors to the normal strict expression parser.
+            if (ref == "eggwars_shop.eggwars_shop_buy_button_cannot_afford") {
+                auto& binding = node->bindings.back();
+                auto* expr = binding.Find("source_property_name");
+                const auto* target = binding.Find("target_property_name");
+                if (target && target->StringOrEmpty() == "#visible" && expr &&
+                    expr->StringOrEmpty() == "((not (#hover_text = '')) and (#inventory_stack_count = '')")
+                    *expr = json::Value(expr->StringOrEmpty() + ")");
+            }
             node->bindingSignatures.push_back(node->bindings.back().Dump());
         }
 
@@ -644,6 +713,26 @@ class Builder {
                 gridTemplateKey = QualifiedTemplateKey(tmpl->StringOrEmpty(), templateNamespace);
                 node->gridTemplate = BuildTemplate(gridTemplateKey, vars, node->path, depth + 1);
             }
+        }
+
+        // The shop tabs and selector rows contain independent controls.
+        // Keep the visibility subscriptions live. Postpone row expansion
+        // until the first selection or until a form supplies that row.
+        if (deferFactories && !buildingPage && !pending && childPatches.empty() &&
+            !childList.empty() && !node->gridTemplate && !node->props.Find("factory") &&
+            node->conditionalVariables.empty() && IndependentPage(ref, overrides, *node)) {
+            auto page = std::make_shared<DeferredFactory>();
+            page->key = resolvedKey;
+            page->ns = ns;
+            page->parentPath = parentPath;
+            page->depth = depth;
+            auto inputs = std::make_shared<PageScope>();
+            inputs->templateNamespace = templateNamespace;
+            inputs->overrides = overrides;
+            parentVars.Snapshot(*inputs);
+            page->page = std::move(inputs);
+            node->pageBody = std::move(page);
+            childList.clear();
         }
 
         node->children.reserve(childList.size());
@@ -720,10 +809,28 @@ class Builder {
                             copied->insert_or_assign(variable.StringOrEmpty(), Sub(variable, vars, nullptr));
                 }
                 node->factoryVariables = std::move(copied);
+                node->factoryControls.reserve(ids->ObjectOrEmpty().size());
+                if (deferFactories && ids->ObjectOrEmpty().size() > 1)
+                    deferredTemplates.reserve(ids->ObjectOrEmpty().size());
                 for (const auto& [id, value] : ids->ObjectOrEmpty())
                     if (value.IsString())
                         addTemplate(id, value.StringOrEmpty());
             }
+        }
+
+        // Zeqa's nested title selectors all publish a constant row even
+        // when disabled. Their generated entries are private to the route.
+        if (ref == "server_form.zeqa_form_factory_template" && node->type == "collection_panel" &&
+            node->factoryControls.size() == 1 && node->factoryControls.front().first == "_zeqa_" &&
+            node->bindings.size() == 6 && node->children.empty()) {
+            const auto gate = [&](size_t index, const char* property) {
+                const auto& binding = node->bindings[index];
+                const auto* source = binding.Find("source_property_name");
+                const auto* target = binding.Find("target_property_name");
+                return source && source->StringOrEmpty() == "(#zq and #zq_c)" &&
+                       target && target->StringOrEmpty() == property;
+            };
+            node->deferDisabledPanel = gate(3, "#enabled") && gate(4, "#visible");
         }
 
         for (const auto& child : node->children) {
@@ -754,9 +861,153 @@ class Builder {
     BuildReport& report;
     const Vars& globals;
     bool deferFactories;
+    bool buildingPage = false;
     const Vars* screenBindings;
     std::string templateNamespace;
     layout::BranchReferences branchReferences;
+
+    // A repeated button may depend on any ancestor. Only reuse a plan
+    // when every inherited lookup, including absent names, still matches.
+    // Never share mutable plans between instances or between screens.
+    struct Prototype {
+        struct Input {
+            std::string key;
+            std::optional<json::Value> value;
+            bool explicitValue;
+        };
+        std::vector<Input> inputs;
+        std::unique_ptr<Node> tree;
+        layout::ViewReferences references;
+        std::string ns, before, after;
+        int depth;
+        size_t count;
+        json::Value overrides;
+
+        bool Matches(const Scope& scope) const {
+            for (const auto& input : inputs) {
+                auto* value = scope.Find(input.key);
+                if (bool(value) != bool(input.value) ||
+                    (value && (*input.value != *value || scope.IsExplicit(input.key) != input.explicitValue)))
+                    return false;
+            }
+            return true;
+        }
+    };
+    std::unordered_map<std::string, std::vector<Prototype>> prototypes;
+    bool recording = false;
+
+    static std::unique_ptr<Node> CopyPlan(const Node& from, const std::string& parent) {
+        if (from.pageBody || !from.factoryControls.empty() || from.factoryVariables)
+            return {};
+        auto node = std::make_unique<Node>();
+        node->name = from.name;
+        node->path = parent.empty() ? from.name : parent + "/" + from.name;
+        node->ns = from.ns;
+        node->type = from.type;
+        node->props = from.props;
+        node->bindings = from.bindings;
+        node->bindingSignatures = from.bindingSignatures;
+        node->conditionalVariables = from.conditionalVariables;
+        node->hasBindingPlan = from.hasBindingPlan;
+        node->deferDisabledPanel = from.deferDisabledPanel;
+        node->deferHidden = from.deferHidden;
+        node->childBindingOrder = from.childBindingOrder;
+        node->propertyBindingOrder = from.propertyBindingOrder;
+        node->children.reserve(from.children.size());
+        for (auto& child : from.children)
+            if (!node->children.emplace_back(CopyPlan(*child, node->path)))
+                return {};
+        if (from.gridTemplate && !(node->gridTemplate = CopyPlan(*from.gridTemplate, node->path)))
+            return {};
+        return node;
+    }
+
+    std::unique_ptr<Node> Repeat(const std::string& key, const json::Value& overrides,
+                                 const std::string& ns, const Scope& parent, const std::string& path,
+                                 int depth) {
+        auto& bucket = prototypes[key];
+        for (const auto& prototype : bucket) {
+            if (depth != prototype.depth || ns != prototype.ns || templateNamespace != prototype.before ||
+                report.nodes + prototype.count >= 100000 || prototype.overrides != overrides ||
+                !prototype.Matches(parent))
+                continue;
+            auto result = CopyPlan(*prototype.tree, path);
+            branchReferences.insert_or_assign(result.get(), prototype.references);
+            templateNamespace = prototype.after;
+            report.nodes += prototype.count;
+            return result;
+        }
+        const auto start = report.nodes;
+        const auto before = templateNamespace;
+        Scope boundary(&parent);
+        std::unordered_set<std::string> reads;
+        if (bucket.size() < 4)
+            boundary.reads = &reads;
+        recording = true;
+        auto built = Build(key, overrides, ns, boundary, path, depth);
+        recording = false;
+        if (built && boundary.reads && report.nodes < 100000 && report.invalidControls.empty() &&
+            report.missingControls.empty() && report.nodes - start <= 256) {
+            Prototype prototype;
+            prototype.tree = CopyPlan(*built, {});
+            if (!prototype.tree)
+                return built;
+            prototype.depth = depth;
+            prototype.count = report.nodes - start;
+            prototype.before = before;
+            prototype.after = templateNamespace;
+            prototype.overrides = overrides;
+            prototype.ns = ns;
+            if (auto it = branchReferences.find(built.get()); it != branchReferences.end())
+                prototype.references = it->second;
+            for (const auto& name : reads) {
+                auto* value = parent.Find(name);
+                prototype.inputs.push_back({name, value ? std::optional(*value) : std::nullopt,
+                                            parent.IsExplicit(name)});
+            }
+            bucket.push_back(std::move(prototype));
+        }
+        return built;
+    }
+
+    static bool IndependentPage(const std::string& ref, const json::Value& overrides, const Node& node) {
+        if (node.bindings.empty())
+            return false;
+        const auto field = [](const json::Value& binding, const char* key) -> std::string_view {
+            const auto* value = binding.Find(key);
+            return value ? std::string_view(value->StringOrEmpty()) : std::string_view{};
+        };
+        const auto& gate = node.bindings.back();
+        if (field(gate, "binding_type") != "view" || field(gate, "target_property_name") != "#visible")
+            return false;
+        // Settings pages are selected by buttons in a separate navigation
+        // panel. A disabled or absent selector leaves its page unopened.
+        if ((node.ns == "general_section" || node.ns == "controls_section") &&
+            node.name.ends_with("_section") && node.path.contains("/general_and_controls_sections/") &&
+            node.bindings.size() == 1 && field(gate, "source_property_name") == "#toggle_state" &&
+            field(gate, "source_control_name").ends_with("_button_toggle")) {
+            const auto* visible = overrides.Find("visible");
+            return visible && !visible->BoolOr(true) && overrides.ObjectOrEmpty().size() <= 2 &&
+                   (overrides.ObjectOrEmpty().size() == 1 || overrides.Find("ignored"));
+        }
+        if (ref == "cubecraft_game_selector.game_row" && node.bindings.size() == 2) {
+            const auto& text = node.bindings.front();
+            return field(text, "binding_type") == "collection" &&
+                   field(text, "binding_collection_name") == "form_buttons" &&
+                   field(text, "binding_name") == "#form_button_text" &&
+                   field(text, "binding_name_override") == "#row_text" &&
+                   field(gate, "source_property_name") == "(not (#row_text = ''))" &&
+                   overrides.ObjectOrEmpty().size() == 1 && overrides.Find("collection_index");
+        }
+        // Tab one is the pack's initial selection. Include it in the tree
+        // that Perlin compiles and scans for textures on its chest worker.
+        return node.ns == "eggwars_shop" && node.name != "tab_1_shop_content" &&
+               node.name.starts_with("tab_") &&
+               node.name.ends_with("_shop_content") && ref == node.ns + "." + node.name &&
+               overrides.ObjectOrEmpty().empty() && node.bindings.size() == 1 &&
+               field(gate, "source_property_name") == "#toggle_state" &&
+               field(gate, "source_control_name").starts_with("eggwars_shop_tab_");
+    }
 
     bool EvaluateScreenCondition(const std::string& expression, json::Value& result) const {
         if (!screenBindings)
@@ -860,6 +1111,8 @@ class Builder {
     void MergeChildren(std::vector<ChildEntry>& list, const json::Value& controls) {
         if (!controls.IsArray())
             return;
+        if (list.empty())
+            list.reserve(controls.ArrayOrEmpty().size());
         for (const json::Value& element : controls.ArrayOrEmpty()) {
             if (!element.IsObject())
                 continue;
@@ -995,8 +1248,15 @@ std::shared_ptr<Node> CompileFactory(UiLibrary& library, DeferredFactory& factor
                                      const Vars* environment) {
     if (!factory.attempted) {
         factory.attempted = true;
-        factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : Vars{}, report,
-                                               environment);
+        if (factory.page) {
+            Builder builder(library, report, environment ? *environment : library.GlobalVariables(), true);
+            factory.compiled = builder.BuildPage(factory);
+            factory.page.reset();
+        } else {
+            static const Vars empty;
+            factory.compiled = SpecializeFactory(library, factory, factory.vars ? *factory.vars : empty,
+                                                report, environment);
+        }
         factory.vars.reset();
     }
     return factory.compiled;

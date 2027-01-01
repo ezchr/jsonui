@@ -701,7 +701,8 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
     const Vars* vars = instanceVars ? &*instanceVars : factoryVars;
     bool deferredView = false;
     for (const json::Value& b : node.bindings) {
-        if (!b.IsObject() || !b.Find("binding_type") || b.Find("binding_type")->StringOr("") != "view")
+        const auto* type = b.Find("binding_type");
+        if (!type || type->StringOrEmpty() != "view")
             continue;
         if (!FindViewSource(*n, b, vars))
             deferredView = true;
@@ -949,26 +950,38 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
         }
     } depthGuard{widgetDepth, rewritesChildren};
 
-    const auto childCount = node.children.size();
+    // The shell owns the original path, bindings and animation state. Only
+    // its child plan comes from the page. Retain the compiled template
+    // across visits without instantiating inactive shop tabs.
+    const Node* body = &node;
+    if (auto& page = node.pageBody) {
+        const bool externalSelector = node.ns == "general_section" || node.ns == "controls_section";
+        if (!page->attempted && (n->visible || (deferredView && !externalSelector)) &&
+            services.factoryTemplate)
+            services.factoryTemplate(*page);
+        if (page->compiled && (n->visible || deferredView || node.ns != "eggwars_shop"))
+            body = page->compiled.get();
+    }
+    const auto childCount = body->children.size();
     n->kids.reserve(childCount);
     const auto& order = [&]() -> const std::vector<std::size_t>& {
-        if (node.hasBindingPlan || childCount < 2)
-            return node.childBindingOrder;
-        auto [entry, inserted] = childOrders.try_emplace(&node);
+        if (body->hasBindingPlan || childCount < 2)
+            return body->childBindingOrder;
+        auto [entry, inserted] = childOrders.try_emplace(body);
         if (inserted)
-            entry->second = ChildBindingOrder(node);
+            entry->second = ChildBindingOrder(*body);
         return entry->second;
     }();
     if (!order.empty())
         scope.pendingChildren.resize(childCount);
     if (order.empty()) {
         for (std::size_t i = 0; i < childCount; ++i)
-            addKid(buildGridChild(*node.children[i], i));
+            addKid(buildGridChild(*body->children[i], i));
     } else {
         std::vector<std::unique_ptr<LNode>> built(childCount);
         for (const auto index : order) {
             scope.childIndex = index;
-            built[index] = buildGridChild(*node.children[index], index);
+            built[index] = buildGridChild(*body->children[index], index);
             scope.pendingChildren[index] = built[index].get();
         }
         scope.pendingChildren.clear();

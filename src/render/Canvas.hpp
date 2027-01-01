@@ -89,6 +89,36 @@ inline void blend(std::uint8_t* d, float r, float g, float b, float a) {
     d[3] = to_byte(oa);
 }
 
+// A stretched texel often covers an entire row of an overlay. Only reuse a
+// result for identical destination bytes, so fractional alpha rounds exactly
+// as it does in blend(), even on a partially painted target.
+inline void blend_span(std::uint8_t* dst, int count, rgba c) {
+    if (count <= 0 || c.a <= 0)
+        return;
+    if (c.a >= 1) {
+        const std::uint8_t pixel[] = {to_byte(c.r), to_byte(c.g), to_byte(c.b), 255};
+        for (int i = 0; i < count; ++i, dst += 4)
+            std::memcpy(dst, pixel, 4);
+        return;
+    }
+    std::uint32_t previous, result;
+    std::memcpy(&previous, dst, 4);
+    blend(dst, c.r, c.g, c.b, c.a);
+    std::memcpy(&result, dst, 4);
+    for (int i = 1; i < count; ++i) {
+        dst += 4;
+        std::uint32_t input;
+        std::memcpy(&input, dst, 4);
+        if (input == previous) {
+            std::memcpy(dst, &result, 4);
+        } else {
+            previous = input;
+            blend(dst, c.r, c.g, c.b, c.a);
+            std::memcpy(&result, dst, 4);
+        }
+    }
+}
+
 enum class sample_mode { color, sdf, coverage };
 
 struct canvas {
@@ -117,9 +147,7 @@ struct canvas {
         if (area.empty() || c.a <= 0)
             return;
         for (int y = area.y0; y < area.y1; ++y)
-            for (int x = area.x0; x < area.x1; ++x)
-                blend(img.rgba.data() + (std::size_t(y) * std::size_t(img.width) + std::size_t(x)) * 4, c.r,
-                      c.g, c.b, c.a);
+            blend_span(img.rgba.data() + (std::size_t(y) * img.width + area.x0) * 4, area.x1 - area.x0, c);
     }
 
     void textured(rect dst, rect src, const image& tex, irect clip, rgba tint, bool bilinear, bool grayscale,
@@ -144,6 +172,39 @@ struct canvas {
         const int ty0 = std::clamp(static_cast<int>(std::floor(sy0)), 0, tex.height - 1);
         const int ty1 = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, ty0, tex.height - 1);
         const float texel_px = src.width == 0 ? pw : pw / std::fabs(src.width);
+        // Precompute point-sample runs once per quad, including mirrored UVs
+        // and clipped origins. Use the scalar sampling formula at boundaries.
+        if (!bilinear && !grayscale && mode == sample_mode::color && !shear_px &&
+            area.x1 - area.x0 >= 32 && area.y1 - area.y0 >= 4 && texel_px >= 4 &&
+            &tex != &img) {
+            struct Run { int x, count, sx; };
+            std::vector<Run> runs;
+            runs.reserve(std::min(tx1 - tx0 + 1, area.x1 - area.x0));
+            for (int x = area.x0; x < area.x1; ++x) {
+                const float fx = (static_cast<float>(x - box.x0) + .5f) / pw;
+                if (fx < 0 || fx >= 1)
+                    continue;
+                const int sx = std::clamp(static_cast<int>(std::floor(src.x + fx * src.width)), tx0, tx1);
+                if (!runs.empty() && runs.back().sx == sx)
+                    ++runs.back().count;
+                else
+                    runs.push_back({x, 1, sx});
+            }
+            for (int y = area.y0; y < area.y1; ++y) {
+                const float fy = (static_cast<float>(y - box.y0) + .5f) / ph;
+                if (fy < 0 || fy > 1)
+                    continue;
+                const int sy = std::clamp(static_cast<int>(std::floor(src.y + fy * src.height)), ty0, ty1);
+                auto* row = img.rgba.data() + std::size_t(y) * img.width * 4;
+                for (const auto& run : runs) {
+                    const auto* p = tex.pixel(run.sx, sy);
+                    blend_span(row + std::size_t(run.x) * 4, run.count,
+                               {p[0] / 255.f * tint.r, p[1] / 255.f * tint.g,
+                                p[2] / 255.f * tint.b, p[3] / 255.f * tint.a});
+                }
+            }
+            return;
+        }
         // Common sprite path: unmodified point-sampled texture, no tint/filter/shear.
         // Preserve the exact source-over implementation for partially transparent pixels.
         if (!bilinear && !grayscale && mode == sample_mode::color && shear_px == 0 && tint.r == 1.f &&

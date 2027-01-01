@@ -63,7 +63,10 @@ void Evaluator::Measure(LNode& n, float pw, float ph, float fillW, float fillH, 
                 return false;
             any = true;
         }
-        return any;
+        // An unsized factory stack with no visible entries has no content
+        // along its main axis. Reserving the entire parent starves adjacent
+        // fill controls, such as the title beside an empty row of actions.
+        return any || (n.src && !n.src->factoryControls.empty() && !n.Get("size"));
     };
     // A grid with a template and a "default" size takes its cells. Reading the parent's extent there made
     // a "100%c" parent leave the grid out: chest forms drew a background without room for their slots.

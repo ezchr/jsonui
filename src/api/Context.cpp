@@ -13,6 +13,44 @@ namespace jsonui {
 namespace {
 using library = engine::UiLibrary;
 
+// Some server menus poll a single fixed collection row per title route.
+// Only the active route supplies content. Leave ordinary collections and
+// controls with cross-control dependencies on the normal evaluation path.
+void prepareMenuSlots(engine::Node& form) {
+    for (auto& child : form.children) {
+        auto& slot = *child;
+        if (slot.type != "collection_panel" || slot.factoryControls.size() != 1 ||
+            !slot.children.empty() || slot.gridTemplate || slot.bindings.size() != 3)
+            continue;
+        const auto* visible = slot.props.Find("visible");
+        const auto* enabled = slot.props.Find("enabled");
+        const auto* bag = slot.props.Find("property_bag");
+        const auto* ids = bag ? bag->Find("#collection_length") : nullptr;
+        if (!visible || visible->BoolOr(true) || !enabled || enabled->BoolOr(true) ||
+            !ids || ids->ArrayOrEmpty().size() != 1 ||
+            ids->ArrayOrEmpty().front().StringOrEmpty() != slot.factoryControls.front().first)
+            continue;
+        bool poll = false;
+        const value *show = nullptr, *enable = nullptr;
+        for (const auto& binding : slot.bindings) {
+            if (binding.Find("source_control_name"))
+                break;
+            const auto* name = binding.Find("binding_name");
+            const auto* alias = binding.Find("binding_name_override");
+            const auto* target = binding.Find("target_property_name");
+            if (name && alias && name->StringOrEmpty() == "#menu_slot_poll" &&
+                alias->StringOrEmpty() == "#collection_length")
+                poll = true;
+            else if (target && target->StringOrEmpty() == "#visible")
+                show = binding.Find("source_property_name");
+            else if (target && target->StringOrEmpty() == "#enabled")
+                enable = binding.Find("source_property_name");
+        }
+        if (poll && show && enable && *show == *enable && show->StringOrEmpty().contains("#title_text"))
+            slot.deferDisabledPanel = true;
+    }
+}
+
 input_mode initial_input_mode(const bindings& natives) {
     const auto flag = [&](const char* name) {
         const auto it = natives.find(name);
@@ -897,7 +935,14 @@ const frame& screen::layout(extent viewport) {
             };
     }
     svc.factoryTemplate = [this](engine::DeferredFactory& factory) {
-        return engine::CompileFactory(*p->lib, factory, p->report, &p->compiledGlobals);
+        if (factory.attempted)
+            return factory.compiled;
+        auto node = engine::CompileFactory(*p->lib, factory, p->report, &p->compiledGlobals);
+        if (node && p->reference == "server_form.third_party_server_screen") {
+            prepareMenuSlots(*node);
+            engine::MarkHiddenBranches(*node);
+        }
+        return node;
     };
     build_report specializedReport;
     svc.controlDiagnostics = &specializedReport.invalidControls;

@@ -127,12 +127,20 @@ class UiLibrary {
 
 struct Node;
 
+struct PageScope {
+    json::Value overrides;
+    Vars values;
+    std::unordered_set<std::string> defaults;
+    std::string templateNamespace;
+};
+
 struct DeferredFactory {
     std::string key, ns, parentPath;
     std::shared_ptr<const Vars> vars;
     int depth = 0;
     bool attempted = false;
     std::shared_ptr<Node> compiled;
+    std::shared_ptr<const PageScope> page;
 };
 
 struct FactoryControl {
@@ -169,6 +177,7 @@ struct Node {
     std::vector<std::unique_ptr<Node>> children;
     std::unique_ptr<Node> gridTemplate;
     std::vector<FactoryControl> factoryControls;
+    std::shared_ptr<DeferredFactory> pageBody;
     std::shared_ptr<const Vars> factoryVariables;
     std::string type;
     std::string ns;
