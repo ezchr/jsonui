@@ -28,6 +28,10 @@ Dim ParseDimUncached(const json::Value& v) {
     if (!v.IsString())
         return dim;
     const std::string& s = v.StringOrEmpty();
+    // As the game reads it (26.70 client): in a sum with a "%" or "px" term, a number with neither, or a
+    // "default" or "fill", is left out ("100% - 4" is "100%", "default-4px" is "-4px"). A string with no
+    // such term keeps them.
+    Dim bare;
     size_t i = 0;
     int sign = 1;
     const auto skip = [&] {
@@ -48,11 +52,14 @@ Dim ParseDimUncached(const json::Value& v) {
         }
         Term t;
         t.sign = sign;
+        bool unit = true;
         if (s.compare(i, 7, "default") == 0) {
             t.kind = Term::Default;
+            unit = false;
             i += 7;
         } else if (s.compare(i, 4, "fill") == 0) {
             t.kind = Term::Fill;
+            unit = false;
             i += 4;
         } else {
             size_t j = i;
@@ -62,16 +69,17 @@ Dim ParseDimUncached(const json::Value& v) {
                 break;
             t.value = std::atof(s.substr(i, j - i).c_str());
             i = j;
+            skip();
             if (i < s.size() && s[i] == '%') {
                 i++;
                 t.kind = Term::Pct;
                 if (s.compare(i, 2, "cm") == 0) {
                     t.kind = Term::PctChildrenMax;
-                    t.value = 100;
+                    t.value = t.value == 0 ? 0 : 100; // the game does not scale it, but drops 0
                     i += 2;
                 } else if (s.compare(i, 2, "sm") == 0) {
                     t.kind = Term::PctSibling;
-                    t.value = 100;
+                    t.value = t.value == 0 ? 0 : 100;
                     i += 2;
                 } else if (i < s.size() && s[i] == 'c') {
                     t.kind = Term::PctChildren;
@@ -85,9 +93,11 @@ Dim ParseDimUncached(const json::Value& v) {
                 }
             } else if (s.compare(i, 2, "px") == 0) {
                 i += 2;
+            } else {
+                unit = false;
             }
         }
-        dim.push_back(t);
+        (unit ? dim : bare).push_back(t);
         skip();
         if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
             sign = s[i] == '-' ? -1 : 1;
@@ -96,7 +106,7 @@ Dim ParseDimUncached(const json::Value& v) {
             sign = 1;
         }
     }
-    return dim;
+    return dim.empty() ? bare : dim;
 }
 
 Dim ParseDim(const json::Value& v) {
