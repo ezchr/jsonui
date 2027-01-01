@@ -509,12 +509,14 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
         n.bag.Erase(key);
     n.defaultKeys.clear();
     n.gatedBindingTargets.clear();
-    if (services.anim) {
+    if (services.anim && !services.anim->anchoredOffsets.empty()) {
         const auto& offsets = services.anim->anchoredOffsets;
         if (const auto it = offsets.find(n.instanceKey); it != offsets.end())
             n.anchoredOffset = it->second;
     }
 
+    if (n.src->bindings.empty())
+        return;
     const auto& order = [&]() -> const std::vector<std::size_t>& {
         if (n.src->hasBindingPlan || n.src->bindings.size() < 2)
             return n.src->propertyBindingOrder;
@@ -540,7 +542,9 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     continue;
             }
             const auto* bindingType = b.Find("binding_type");
-            const auto type = bindingType ? bindingType->StringOr("global") : "global";
+            const std::string_view type = bindingType && bindingType->IsString()
+                                              ? std::string_view(bindingType->StringOrEmpty())
+                                              : std::string_view("global");
             hasView |= type == "view";
             if (type == "none")
                 continue;
@@ -633,9 +637,10 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                 const bool deliverOffset =
                     offset && (!rec || !rec->delivered || rec->value.Dump() != value.Dump());
                 if (rec) {
-                    if (!rec->hasValue || rec->value != value)
+                    if (!rec->hasValue || rec->value != value) {
                         ++services.anim->bindingRecChanges;
-                    rec->value = value;
+                        rec->value = value;
+                    }
                     rec->hasValue = true;
                     rec->delivered = true;
                 }
@@ -728,7 +733,7 @@ void Evaluator::ApplyBindings(LNode& n, const std::vector<Collection>& collectio
                     return Lookup(*source, name, vars, out);
                 };
                 json::Value result;
-                std::string text = expr->StringOrEmpty();
+                const auto& text = expr->StringOrEmpty();
                 bool found;
                 if (!IsExpression(text) && !text.empty() && (text[0] == '#' || text[0] == '$')) {
                     found = read(text, result);

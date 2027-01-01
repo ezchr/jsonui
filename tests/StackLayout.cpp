@@ -33,6 +33,25 @@ int main() {
     context ctx;
     value document;
     std::string error;
+    value header;
+    CHECK(value::Parse(R"({
+        "namespace":"toolbar",
+        "page":{"type":"stack_panel","orientation":"horizontal","controls":[
+          {"title":{"type":"panel","size":["fill",20]}},
+          {"actions":{"type":"stack_panel","orientation":"horizontal",
+           "factory":{"name":"items","control_name":"toolbar.action"},
+           "bindings":[{"binding_name":"#count","binding_name_override":"#collection_length"}]}},
+          {"close":{"type":"panel","size":[20,20]}}]},
+        "action":{"type":"panel","size":[16,20]}
+    })", header, error));
+    auto bar = ctx.create_document(header, "toolbar.page");
+    for (int count : {0, 2, 0}) {
+        bar.set("#count", value(count));
+        const auto& layout = bar.layout({320, 20});
+        CHECK(near(bounds(layout, "actions").width, count * 16));
+        CHECK(near(bounds(layout, "title").width, 300 - count * 16));
+        CHECK(near(bounds(layout, "close").x, 300));
+    }
     // A chest form: the background is as high as the stack inside it, and the grid of slots and
     // one block of that stack have the height "default".
     CHECK(value::Parse(R"json({

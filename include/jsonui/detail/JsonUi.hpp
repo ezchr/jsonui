@@ -127,12 +127,20 @@ class UiLibrary {
 
 struct Node;
 
+struct PageScope {
+    json::Value overrides;
+    Vars values;
+    std::unordered_set<std::string> defaults;
+    std::string templateNamespace;
+};
+
 struct DeferredFactory {
     std::string key, ns, parentPath;
     std::shared_ptr<const Vars> vars;
     int depth = 0;
     bool attempted = false;
     std::shared_ptr<Node> compiled;
+    std::shared_ptr<const PageScope> page;
 };
 
 struct FactoryControl {
@@ -161,16 +169,25 @@ struct Node {
     bool hasBindingPlan = false;
     // Set by a form host only on independent, title-selected panels.
     bool deferDisabledPanel = false;
+    // Set by MarkHiddenBranches: nothing outside the branch notices that it is missing.
+    bool deferHidden = false;
     std::vector<std::size_t> childBindingOrder, propertyBindingOrder;
 
     std::vector<json::Value> conditionalVariables;
     std::vector<std::unique_ptr<Node>> children;
     std::unique_ptr<Node> gridTemplate;
     std::vector<FactoryControl> factoryControls;
+    std::shared_ptr<DeferredFactory> pageBody;
     std::shared_ptr<const Vars> factoryVariables;
     std::string type;
     std::string ns;
 };
+
+// Marks the branches that a screen can leave out until they show for the first time, and returns how
+// many there are. Menus of servers hold all of their pages at once and show one.
+// `unclear` gets the paths of controls whose searches are only known while the screen runs. Only a
+// branch that holds all of them can be marked.
+std::size_t MarkHiddenBranches(Node& root, std::vector<std::string>* unclear = nullptr);
 
 struct BuildReport {
     size_t nodes = 0;

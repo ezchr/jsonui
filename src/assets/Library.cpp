@@ -17,6 +17,9 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <atomic>
+#include <exception>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -559,6 +562,94 @@ bool UiLibrary::Scan() {
                 if (packRoots)
                     registerPath(rel);
             }
+        // Archive streams need ordered access. Decode independent documents
+        // in bounded batches and commit in manifest order so pack precedence,
+        // inherited namespaces and diagnostics are deterministic.
+        struct Pending {
+            std::string rel, actual, name, text, error;
+            uint64_t stamp = 0;
+            bool ready = false;
+            std::shared_ptr<const json::Value> doc;
+            std::exception_ptr failure;
+        };
+        std::vector<Pending> batch;
+        size_t bytes = 0;
+        const auto flush = [&] {
+            std::atomic_size_t next{0};
+            const auto decode = [&] {
+                for (;;) {
+                    const auto i = next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= batch.size())
+                        return;
+                    auto& item = batch[i];
+                    if (!item.ready)
+                        continue;
+                    try {
+                        item.doc = Documents().Parse(item.text, item.error);
+                    } catch (...) {
+                        item.failure = std::current_exception();
+                    }
+                }
+            };
+#if !defined(__EMSCRIPTEN__)
+            if (bytes >= 512 * 1024 && batch.size() >= 8) {
+                const auto count = std::min(4u, std::thread::hardware_concurrency());
+                std::vector<std::thread> workers;
+                workers.reserve(3);
+                for (unsigned i = 1; i < count; ++i) {
+                    try {
+                        workers.emplace_back(decode);
+                    } catch (const std::system_error&) {
+                        break; // The caller drains all remaining jobs.
+                    }
+                }
+                decode();
+                for (auto& worker : workers)
+                    worker.join();
+            } else
+#endif
+                decode();
+            for (auto& item : batch) {
+                if (item.failure)
+                    std::rethrow_exception(item.failure);
+                const auto& rel = item.rel;
+                const auto& actual = item.actual;
+                const auto& name = item.name;
+                const auto stamp = item.stamp;
+                auto& doc = item.doc;
+                if (!doc || !doc->IsObject()) {
+                    problems.push_back(name + ": invalid UI document " + item.error);
+                    continue;
+                }
+                const auto* declared = doc->Find("namespace");
+                std::string ns;
+                if (declared && declared->IsString())
+                    ns = declared->StringOrEmpty();
+                if (packRoots) {
+                    if (!declared || declared->IsNull())
+                        ns = "_root";
+                    else if (declared->IsBool())
+                        ns = declared->BoolOr() ? "true" : "false";
+                    auto [resource, first] = fileNamespaces.try_emplace(rel, ns);
+                    if (!first && declared && declared->IsObject())
+                        resource->second.clear();
+                } else {
+                    if (ns.empty()) {
+                        auto inherited = fileNamespaces.find(rel);
+                        if (inherited == fileNamespaces.end())
+                            inherited = fileNamespaces.find(actual);
+                        if (inherited == fileNamespaces.end())
+                            continue;
+                        ns = inherited->second;
+                    }
+                    fileNamespaces[rel] = ns;
+                    fileNamespaces[actual] = ns;
+                }
+                files.push_back({rel, name, r, stamp, ns, std::move(doc)});
+            }
+            batch.clear();
+            bytes = 0;
+        };
         std::unordered_set<std::string> processed;
         for (const auto& rel : order) {
             const auto actual = resolve(rel);
@@ -569,6 +660,7 @@ bool UiLibrary::Scan() {
                 folded == foldedDefs || folded == foldedGlobal)
                 continue;
             if (!plainFile(*actual) && !withinPack(path)) {
+                flush();
                 problems.push_back(path.string() + ": path escapes resource pack");
                 continue;
             }
@@ -577,38 +669,17 @@ bool UiLibrary::Scan() {
             const auto stamp = cached != looseStamps.end() ? cached->second : Stamp(name);
             if (cached == looseStamps.end() && !std::binary_search(found.begin(), found.end(), *actual))
                 stamps.emplace_back(name, stamp);
-            std::shared_ptr<const json::Value> doc;
-            std::string text, error;
-            if (!read(*actual, text, true) || !(doc = Documents().Parse(text, error)) || !doc->IsObject()) {
-                problems.push_back(name + ": invalid UI document " + error);
-                continue;
-            }
-            const auto* declared = doc->Find("namespace");
-            std::string ns;
-            if (declared && declared->IsString())
-                ns = declared->StringOrEmpty();
-            if (packRoots) {
-                if (!declared || declared->IsNull())
-                    ns = "_root";
-                else if (declared->IsBool())
-                    ns = declared->BoolOr() ? "true" : "false";
-                auto [resource, first] = fileNamespaces.try_emplace(rel, ns);
-                if (!first && declared && declared->IsObject())
-                    resource->second.clear();
-            } else {
-                if (ns.empty()) {
-                    auto inherited = fileNamespaces.find(rel);
-                    if (inherited == fileNamespaces.end())
-                        inherited = fileNamespaces.find(*actual);
-                    if (inherited == fileNamespaces.end())
-                        continue;
-                    ns = inherited->second;
-                }
-                fileNamespaces[rel] = ns;
-                fileNamespaces[*actual] = ns;
-            }
-            files.push_back({rel, name, r, stamp, ns, std::move(doc)});
+            auto& item = batch.emplace_back();
+            item.rel = rel;
+            item.actual = *actual;
+            item.name = name;
+            item.stamp = stamp;
+            item.ready = read(*actual, item.text, true);
+            bytes += item.text.size();
+            if (bytes >= 8 * 1024 * 1024 || batch.size() >= 512)
+                flush();
         }
+        flush();
     }
     if (packRoots) {
         std::ranges::stable_sort(files, {}, &File::rel);

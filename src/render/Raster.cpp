@@ -204,15 +204,24 @@ void renderer::render_into(image& target, const frame& scene, const render_optio
                 const bool horizontal = dir && dir->IsString() && dir->StringOrEmpty() == "horizontal";
                 const auto full = cv.snap(c.bounds);
                 const auto box = intersect(full, clip);
-                for (int y = box.y0; y < box.y1; ++y)
-                    for (int x = box.x0; x < box.x1; ++x) {
-                        const float t = horizontal ? (x - full.x0 + .5f) / std::max(1, full.x1 - full.x0)
-                                                   : (y - full.y0 + .5f) / std::max(1, full.y1 - full.y0);
-                        blend(target.rgba.data() +
-                                  (std::size_t(y) * std::size_t(target.width) + std::size_t(x)) * 4,
-                              c1.r + (c2.r - c1.r) * t, c1.g + (c2.g - c1.g) * t, c1.b + (c2.b - c1.b) * t,
-                              (c1.a + (c2.a - c1.a) * t) * c.alpha);
+                if (!horizontal && !box.empty()) {
+                    for (int y = box.y0; y < box.y1; ++y) {
+                        const float t = (y - full.y0 + .5f) / std::max(1, full.y1 - full.y0);
+                        blend_span(target.rgba.data() + (std::size_t(y) * target.width + box.x0) * 4,
+                                   box.x1 - box.x0,
+                                   {c1.r + (c2.r - c1.r) * t, c1.g + (c2.g - c1.g) * t,
+                                    c1.b + (c2.b - c1.b) * t, (c1.a + (c2.a - c1.a) * t) * c.alpha});
                     }
+                } else
+                    for (int y = box.y0; y < box.y1; ++y)
+                        for (int x = box.x0; x < box.x1; ++x) {
+                            const float t = horizontal ? (x - full.x0 + .5f) / std::max(1, full.x1 - full.x0)
+                                                       : (y - full.y0 + .5f) / std::max(1, full.y1 - full.y0);
+                            blend(target.rgba.data() +
+                                      (std::size_t(y) * std::size_t(target.width) + std::size_t(x)) * 4,
+                                  c1.r + (c2.r - c1.r) * t, c1.g + (c2.g - c1.g) * t,
+                                  c1.b + (c2.b - c1.b) * t, (c1.a + (c2.a - c1.a) * t) * c.alpha);
+                        }
                 drawn = true;
             } else {
                 raster::custom_context context{cv,

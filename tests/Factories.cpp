@@ -53,6 +53,67 @@ int main() {
         result.identity = std::move(identity);
         return result;
     };
+    value slots;
+    std::string errorSlots;
+    // A hidden tab must read updated slot values when selected again.
+    value shop;
+    CHECK(value::Parse(R"ui({
+      "namespace":"eggwars_shop",
+      "screen":{"type":"screen","$caption":"Cost","controls":[
+        {"eggwars_shop_tab_2":{"type":"panel","bindings":[
+            {"binding_name":"#selected","binding_name_override":"#toggle_state"}]}},
+        {"tab_2_shop_content@eggwars_shop.tab_2_shop_content":{}}]},
+      "tab_2_shop_content":{"type":"panel","bindings":[
+        {"binding_type":"view","source_control_name":"eggwars_shop_tab_2",
+         "source_property_name":"#toggle_state","target_property_name":"#visible"}],
+        "controls":[{"price":{"type":"label","text":"$caption","bindings":[
+            {"binding_name":"#amount"}]}}]}
+    })ui", shop, errorSlots));
+    auto tabs = ctx.create_document(shop, "eggwars_shop.screen");
+    tabs.set("#selected", value(false));
+    CHECK(paths(tabs.layout(view), "price").empty());
+    const auto initial = tabs.report().nodes;
+    tabs.set("#amount", value(5));
+    tabs.set("#selected", value(true));
+    CHECK(number(find(tabs.layout(view), "price"), "#amount") == 5);
+    const auto opened = tabs.report().nodes;
+    CHECK(opened > initial);
+    tabs.set("#selected", value(false));
+    CHECK(paths(tabs.layout(view), "price").empty());
+    tabs.set("#amount", value(9));
+    tabs.set("#selected", value(true));
+    CHECK(number(find(tabs.layout(view), "price"), "#amount") == 9);
+    CHECK(tabs.report().nodes == opened);
+    CHECK(value::Parse(R"ui({
+      "namespace":"server_form",
+      "third_party_server_screen":{"type":"screen","controls":[
+        {"server_form_factory":{"type":"factory","control_ids":{"long_form":"server_form.choices"}}}]},
+      "choices":{"type":"panel","controls":[{"slot":{
+        "type":"collection_panel","visible":false,"enabled":false,
+        "property_bag":{"#collection_length":["row"]},
+        "factory":{"name":"menu_slot_factory","control_ids":{"row":"server_form.content"}},
+        "bindings":[
+          {"binding_type":"view","source_property_name":"(#title_text = 'Open')","target_property_name":"#visible"},
+          {"binding_type":"view","source_property_name":"(#title_text = 'Open')","target_property_name":"#enabled"},
+          {"binding_type":"global","binding_name":"#menu_slot_poll","binding_name_override":"#collection_length"}
+        ]}}]},
+      "content":{"type":"label","text":"Ready"}
+    })ui",
+                       slots, errorSlots));
+    auto selector = ctx.create_document(slots, "server_form.third_party_server_screen");
+    const auto select = [&](std::string title) {
+        auto form = item("long_form", "stable");
+        form.properties["#title_text"] = value(title);
+        selector.set("#title_text", value(title));
+        selector.set_factory("server_form_factory", {form});
+        return paths(selector.layout(view), "content").size();
+    };
+    CHECK(select("Closed") == 0);
+    const auto closedCount=selector.report().nodes;
+    CHECK(select("Open")==1);
+    CHECK(selector.report().nodes>closedCount);
+    CHECK(select("Closed")==0);
+    CHECK(select("Open")==1);
     value factoryDocument;
     std::string factoryError;
     CHECK(value::Parse(R"({

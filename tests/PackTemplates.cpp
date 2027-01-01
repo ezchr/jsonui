@@ -56,6 +56,9 @@ int main() {
         "notice":{"type":"panel","$kind|default":"","$marker":"('%' + $kind + '%')",
             "controls":[{"mark":{"type":"label","text":"$marker","localize":false}}]},
         "news@shop.notice":{"$kind":"news"},
+        "key":{"type":"panel","$pack:1_text":"one","$kind":"news","controls":[
+            {"named":{"type":"label","text":"$pack:1_text","localize":false}},
+            {"joined":{"type":"label","text":"$kind:$kind","localize":false}}]},
         "cell":{"type":"label","text":"#label","localize":false,"collection_index":"$at",
             "bindings":[{"binding_type":"collection","binding_collection_name":"goods","binding_name":"#label"}]},
         "drawer":{"type":"stack_panel","collection_name":"goods","bindings":[
@@ -185,6 +188,10 @@ int main() {
 
     CHECK(find(layout("shop.news"), "mark").text == "%news%");
 
+    const auto key = layout("shop.key");
+    CHECK(find(key, "named").text == "one");
+    CHECK(find(key, "joined").text == "news:news");
+
     const auto toast = layout("shop.toast_page");
     CHECK(find(toast, "toast").bounds.height == 13);
     CHECK(find(toast, "second").bounds.y == find(toast, "toast").bounds.y + 5);
@@ -196,5 +203,39 @@ int main() {
     CHECK(std::ranges::none_of(badge.draws, [&](const draw_command& command) {
         return badge.controls[command.control_index].id == "hover";
     }));
+    // Repeated templates must preserve the instance path and inherited
+    // label, including when a binding switches affordability at runtime.
+    value prices;
+    CHECK(value::Parse(R"UI({
+      "namespace":"eggwars_shop",
+      "prices":{"type":"screen","controls":[
+        {"a@eggwars_shop.line":{"$cost":"iron"}},
+        {"b@eggwars_shop.line":{"$cost":"gold"}},
+        {"c@eggwars_shop.line":{"$cost":"iron"}}]},
+      "line":{"type":"panel","controls":[
+        {"red@eggwars_shop.eggwars_shop_buy_button_cannot_afford":{}}]},
+      "eggwars_shop_buy_button_cannot_afford":{"type":"label","text":"$cost","bindings":[
+        {"binding_name":"#hover_text"},{"binding_name":"#inventory_stack_count"},
+        {"binding_type":"view","target_property_name":"#visible",
+         "source_property_name":"((not (#hover_text = '')) and (#inventory_stack_count = '')"}]}
+    })UI", prices, error));
+    auto shop = ctx.create_document(prices, "eggwars_shop.prices");
+    shop.set("#hover_text", value("cost"));
+    shop.set("#inventory_stack_count", value(""));
+    const auto& firstPrices = shop.layout(view);
+    std::vector<std::string> labels;
+    for (auto& entry : firstPrices.controls) {
+        if (entry.id != "red")
+            continue;
+        CHECK(entry.path.ends_with(std::string(1, static_cast<char>('a' + labels.size())) + "/red"));
+        labels.push_back(entry.text);
+    }
+    CHECK((labels == std::vector<std::string>{"iron", "gold", "iron"}));
+    shop.set("#inventory_stack_count", value("2"));
+    CHECK(!seek(shop.layout(view), "red"));
+    shop.set("#inventory_stack_count", value(""));
+    CHECK(seek(shop.layout(view), "red"));
+    shop.set("#hover_text", value(""));
+    CHECK(!seek(shop.layout(view), "red"));
     std::cout << "Pack templates passed\n";
 }

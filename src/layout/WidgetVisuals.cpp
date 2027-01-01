@@ -112,8 +112,12 @@ bool IsWidgetArtwork(const LNode& parent, std::string_view child) {
 void ApplyWidgetVisuals(LNode& node, bool hostPresentation) {
     if (!node.visible || !node.paint)
         return;
-    const bool hover = state(node, "#hovered") || state(node, "#focused");
-    const bool pressed = state(node, "#pressed");
+    // Panels, labels and sprites carry focus state too, but never choose artwork.
+    const bool widget = node.type == "button" || node.type == "toggle" || node.type == "dropdown" ||
+                        (!hostPresentation && (node.type == "slider" || node.type == "slider_box" ||
+                                               node.type == "edit_box"));
+    const bool hover = widget && (state(node, "#hovered") || state(node, "#focused"));
+    const bool pressed = widget && state(node, "#pressed");
     if (node.type == "button" || (!hostPresentation && node.type == "edit_box"))
         button_artwork(node, hover, pressed);
     else if (node.type == "toggle" || node.type == "dropdown")

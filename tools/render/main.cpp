@@ -2,11 +2,49 @@
 #include <jsonui/jsonui.hpp>
 
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
 namespace {
+void applyForm(jsonui::screen& screen, const std::string& file) {
+    std::ifstream in(file);
+    if (!in)
+        throw std::runtime_error("cannot read " + file);
+    std::string bytes{std::istreambuf_iterator<char>(in), {}}, error;
+    jsonui::value doc;
+    if (!jsonui::value::Parse(bytes, doc, error))
+        throw std::runtime_error(error);
+    const auto* globals = doc.Find("bindings");
+    const auto* collections = doc.Find("collections");
+    const auto* buttons = collections ? collections->Find("form_buttons") : nullptr;
+    if (!globals || !globals->IsObject() || !buttons || !buttons->IsArray())
+        throw std::invalid_argument("expected bindings and collections.form_buttons");
+    jsonui::factory_item root;
+    root.id = "long_form";
+    for (const auto& [key, value] : globals->ObjectOrEmpty()) {
+        screen.set(key, value);
+        if (key == "#title_text" || key == "#form_text")
+            root.properties.insert_or_assign(key, value);
+    }
+    screen.set_factory("server_form_factory", {root});
+    std::vector<jsonui::factory_item> items;
+    std::vector<jsonui::bindings> rows;
+    for (const auto& row : buttons->ArrayOrEmpty()) {
+        if (!row.IsObject())
+            throw std::invalid_argument("expected a button object");
+        auto& item = items.emplace_back();
+        item.id = "button";
+        item.collection = "form_buttons";
+        item.index = static_cast<int>(rows.size());
+        rows.emplace_back(row.ObjectOrEmpty().begin(), row.ObjectOrEmpty().end());
+    }
+    screen.set_factory("buttons", std::move(items));
+    screen.set_collection("form_buttons", std::move(rows));
+}
+
 void usage() {
     std::cerr
         << "Usage: jsonui-render [options] namespace.control output.png\n"
@@ -17,6 +55,7 @@ void usage() {
            "  --platform NAME      windows_desktop, windows_gamepad, pocket_phone, pocket_tablet, xbox,\n"
            "                       playstation, switch, education (default windows_desktop)\n"
            "  --set NAME=JSON      global binding (#name) or screen variable ($name)\n"
+           "  --form-fixture FILE  long form with bindings and collections.form_buttons\n"
            "  --time SECONDS       advance animations before rendering\n"
            "  --fire EVENT         fire an animation event (repeatable)\n"
            "  --background RRGGBB  opaque background colour\n"
@@ -39,6 +78,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> positional, fires;
         float width = 320, height = 180, scale = 2, time = 0;
         std::uint32_t background = 0;
+        std::string fixture;
         std::string locale = "en_US";
         jsonui::platform profile = jsonui::platform::windows_desktop;
         for (int i = 1; i < argc; ++i) {
@@ -50,6 +90,9 @@ int main(int argc, char** argv) {
             if (arg == "--pack") {
                 need(1);
                 packs.emplace_back(argv[++i]);
+            } else if (arg == "--form-fixture") {
+                need(1);
+                fixture = argv[++i];
             } else if (arg == "--assets") {
                 need(1);
                 extra.emplace_back(argv[++i]);
@@ -111,6 +154,8 @@ int main(int argc, char** argv) {
         ctx.set_asset_roots(roots);
         auto screen = ctx.create(positional[0]);
         screen.set_gui_scale(scale);
+        if (!fixture.empty())
+            applyForm(screen, fixture);
         for (auto& [name, v] : sets) {
             if (name.starts_with('$'))
                 screen.set_variable(name, std::move(v));

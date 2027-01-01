@@ -11,6 +11,7 @@ add_library(jsonui STATIC
     src/api/Context.cpp
     src/api/Platform.cpp
     src/compiler/Controls.cpp
+    src/compiler/HiddenBranches.cpp
     src/expressions/Expression.cpp
     src/assets/Library.cpp
     src/assets/Assets.cpp
@@ -39,6 +40,10 @@ add_library(jsonui STATIC
 set_source_files_properties(src/render/Image.cpp src/text/Fonts.cpp
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(jsonui::jsonui ALIAS jsonui)
+if(NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+    target_link_libraries(jsonui PRIVATE Threads::Threads)
+endif()
 target_compile_features(jsonui PUBLIC cxx_std_23)
 set_target_properties(jsonui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(jsonui PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
@@ -55,6 +60,10 @@ if(JSONUI_BUILD_TOOLS)
     target_link_libraries(jsonui-inspect PRIVATE jsonui::jsonui)
     add_executable(jsonui-render tools/render/main.cpp)
     target_link_libraries(jsonui-render PRIVATE jsonui::jsonui)
+    add_executable(jsonui-shopbench tools/shopbench/main.cpp)
+    target_link_libraries(jsonui-shopbench PRIVATE jsonui::jsonui)
+    add_executable(jsonui-sweep tools/sweep/main.cpp)
+    target_link_libraries(jsonui-sweep PRIVATE jsonui::jsonui)
     add_executable(jsonui-bench tools/bench/main.cpp)
     target_link_libraries(jsonui-bench PRIVATE jsonui::jsonui)
     add_executable(jsonui-formbench tools/formbench/main.cpp)
@@ -122,6 +131,9 @@ if(JSONUI_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_executable(jsonui-pack-templates-test tests/PackTemplates.cpp)
     target_link_libraries(jsonui-pack-templates-test PRIVATE jsonui::jsonui)
     add_test(NAME jsonui-pack-templates COMMAND jsonui-pack-templates-test)
+    add_executable(jsonui-hidden-branches-test tests/HiddenBranches.cpp)
+    target_link_libraries(jsonui-hidden-branches-test PRIVATE jsonui::jsonui)
+    add_test(NAME jsonui-hidden-branches COMMAND jsonui-hidden-branches-test)
     add_executable(jsonui-factories-test tests/Factories.cpp)
     target_link_libraries(jsonui-factories-test PRIVATE jsonui::jsonui)
     add_test(NAME jsonui-factories COMMAND jsonui-factories-test)
