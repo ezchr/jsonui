@@ -1031,7 +1031,9 @@ std::unique_ptr<LNode> Evaluator::Instantiate(const Node& node,
                 limit = n->Get("maximum_grid_items");
             const auto* integer = limit ? limit->GetIf<std::int64_t>() : nullptr;
             const auto maxItems = integer ? std::clamp(*integer, std::int64_t{-1}, std::int64_t{16384}) : -1;
-            if (collection.empty())
+            // A collection nobody supplies (a pack's own name, used to build one cell when a binding
+            // matches) counts like no collection: the grid makes the cells it asks for.
+            if (collection.empty() || (available == 0 && !data.HasCollection(collection)))
                 count = static_cast<int>(std::max<std::int64_t>(0, maxItems));
             else
                 count = maxItems < 0 ? available : std::min(static_cast<int>(maxItems), available);

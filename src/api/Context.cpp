@@ -260,6 +260,10 @@ struct data_source final : engine::UiData {
         return true;
     }
 
+    bool HasCollection(const std::string& name) const override {
+        return collections.find(name) != collections.end();
+    }
+
     int CollectionSize(const std::string& name) const override {
         auto it = collections.find(name);
         return it == collections.end() ? 0 : static_cast<int>(std::min<size_t>(16384, it->second.size()));

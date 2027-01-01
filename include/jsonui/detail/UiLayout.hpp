@@ -44,6 +44,10 @@ class UiData {
     virtual ~UiData() = default;
     virtual bool Global(const std::string& name, json::Value& out) const = 0;
 
+    // Whether the host supplies this collection at all (an empty one is supplied).
+    virtual bool HasCollection(const std::string&) const {
+        return true;
+    }
     virtual int CollectionSize(const std::string& collection) const {
         return 0;
     }
